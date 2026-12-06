@@ -2,11 +2,18 @@
 
 #include <stdlib.h>
 
+#include "arena.h"
 #include "value.h"
 
+struct Environment {
+    Environment *parent;
+    const AstNode *owner;
+    Value cells[];
+};
+
 typedef struct {
-    Value *globals;
-    Value *locals;
+    Arena heap;
+    Environment *environment;
     FILE *output;
     Diagnostic *diagnostic;
     unsigned depth;
@@ -39,8 +46,46 @@ static bool enter_node(Interpreter *interpreter, Token token)
 
 static Value *variable(Interpreter *interpreter, const AstNode *node)
 {
-    Value *slots = node->binding_global ? interpreter->globals : interpreter->locals;
-    return &slots[node->binding_slot];
+    Environment *frame = interpreter->environment;
+    while (frame->owner != node->binding_scope) {
+        frame = frame->parent;
+    }
+    return &frame->cells[node->binding_slot];
+}
+
+static Environment *new_environment(Interpreter *interpreter, Environment *parent,
+                                    const AstNode *owner, size_t count, Token token)
+{
+    Environment *frame = NULL;
+    if (count <= (SIZE_MAX - sizeof(*frame)) / sizeof(frame->cells[0])) {
+        frame = arena_alloc(&interpreter->heap, sizeof(*frame) + count * sizeof(frame->cells[0]));
+    }
+    if (!frame) {
+        execution_error(interpreter, token, "Internal Error", "not enough memory for variable storage");
+        return NULL;
+    }
+    frame->parent = parent;
+    frame->owner = owner;
+    return frame;
+}
+
+static List *new_list(Interpreter *interpreter, size_t count, Token token)
+{
+    List *list = NULL;
+    if (count <= (SIZE_MAX - sizeof(*list)) / sizeof(list->items[0])) {
+        list = arena_alloc(&interpreter->heap, sizeof(*list) + count * sizeof(list->items[0]));
+    }
+    if (!list) {
+        execution_error(interpreter, token, "Internal Error", "not enough memory for a list");
+        return NULL;
+    }
+    list->count = count;
+    return list;
+}
+
+static Value capture(const Interpreter *interpreter, const AstNode *node)
+{
+    return (Value){.type = TYPE_FUNCTION, .as.closure = {node, interpreter->environment}};
 }
 
 static bool evaluate(Interpreter *interpreter, const AstNode *node, Value *result);
@@ -127,36 +172,84 @@ static bool evaluate_binary(Interpreter *interpreter, const AstNode *node, Value
     return true;
 }
 
-static bool evaluate_print(Interpreter *interpreter, const AstNode *node, Value *result)
+static bool invoke(Interpreter *interpreter, Closure closure, const Value *arguments,
+                   Value *result)
 {
-    const AstNode *arguments = node->as.call.arguments;
-    size_t count = 0;
-    for (const AstNode *argument = arguments; argument; argument = argument->next) {
-        ++count;
-    }
-
-    Value *values = count ? calloc(count, sizeof(*values)) : NULL;
-    if (count && !values) {
-        return execution_error(interpreter, node->token, "Internal Error",
-                               "not enough memory to evaluate print arguments");
-    }
-
-    size_t index = 0;
-    for (const AstNode *argument = arguments; argument; argument = argument->next) {
-        if (!evaluate(interpreter, argument, &values[index++])) {
-            free(values);
+    const AstNode *function = closure.function;
+    Environment *frame = closure.environment;
+    if (function->scope_slots) {
+        frame = new_environment(interpreter, frame, function, function->scope_slots, function->token);
+        if (!frame) {
             return false;
         }
     }
 
-    for (index = 0; index < count; ++index) {
+    size_t index = 0;
+    for (const AstNode *parameter = function->as.function.parameters;
+         parameter; parameter = parameter->next) {
+        frame->cells[parameter->binding_slot] = arguments[index++];
+    }
+
+    Environment *caller = interpreter->environment;
+    interpreter->environment = frame;
+    bool success;
+    if (function->kind == AST_LAMBDA) {
+        success = evaluate(interpreter, function->as.function.body, result);
+    } else {
+        *result = (Value){.type = TYPE_UNIT};
+        success = execute(interpreter, function->as.function.body, result) != FLOW_ERROR;
+    }
+    interpreter->environment = caller;
+    return success;
+}
+
+static bool evaluate_values(Interpreter *interpreter, const AstNode *node, Value *values)
+{
+    for (; node; node = node->next, ++values) {
+        if (!evaluate(interpreter, node, values)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool evaluate_list(Interpreter *interpreter, const AstNode *node, Value *result)
+{
+    List *list = new_list(interpreter, node->as.list.count, node->token);
+    if (!list || !evaluate_values(interpreter, node->as.list.elements, list->items)) {
+        return false;
+    }
+    *result = (Value){.type = TYPE_LIST, .as.list = list};
+    return true;
+}
+
+static bool apply_map(Interpreter *interpreter, Token token, const Value *arguments, Value *result)
+{
+    const List *input = arguments[1].as.list;
+    List *output = new_list(interpreter, input->count, token);
+    if (!output) {
+        return false;
+    }
+    Closure callback = arguments[0].as.closure;
+    for (size_t index = 0; index < input->count; ++index) {
+        if (!invoke(interpreter, callback, &input->items[index], &output->items[index])) {
+            return false;
+        }
+    }
+    *result = (Value){.type = TYPE_LIST, .as.list = output};
+    return true;
+}
+
+static bool apply_print(Interpreter *interpreter, const AstNode *node,
+                        const Value *arguments, Value *result)
+{
+    for (size_t index = 0; index < node->as.call.count; ++index) {
         if (index > 0) {
             fputc(' ', interpreter->output);
         }
-        value_print(interpreter->output, values[index]);
+        value_print(interpreter->output, arguments[index]);
     }
     fputc('\n', interpreter->output);
-    free(values);
 
     if (ferror(interpreter->output)) {
         return execution_error(interpreter, node->token, "Runtime Error", "could not write output");
@@ -165,39 +258,38 @@ static bool evaluate_print(Interpreter *interpreter, const AstNode *node, Value 
     return true;
 }
 
-static bool evaluate_function_call(Interpreter *interpreter, const AstNode *call,
-                                   Value *result)
+static bool evaluate_call(Interpreter *interpreter, const AstNode *node, Value *result)
 {
-    const AstNode *function = call->as.call.target;
-    size_t count = function->as.function.local_count;
-    Value *locals = count ? calloc(count, sizeof(*locals)) : NULL;
-    if (count && !locals) {
-        return execution_error(interpreter, call->token, "Internal Error",
-                               "not enough memory for function locals");
-    }
-
-    /* Evaluate arguments left to right with the caller's locals still active. */
-    const AstNode *argument = call->as.call.arguments;
-    for (const AstNode *parameter = function->as.function.parameters;
-         parameter; parameter = parameter->next, argument = argument->next) {
-        if (!evaluate(interpreter, argument, &locals[parameter->binding_slot])) {
-            free(locals);
-            return false;
-        }
-    }
-
-    Value *caller_locals = interpreter->locals;
-    interpreter->locals = locals;
-    Value returned = {.type = TYPE_UNIT};
-    Flow flow = execute(interpreter, function->as.function.body, &returned);
-    interpreter->locals = caller_locals;
-    free(locals);
-    if (flow == FLOW_ERROR) {
+    Value callee;
+    Builtin builtin = node->as.call.builtin;
+    if (builtin == BUILTIN_NONE && !evaluate(interpreter, node->as.call.callee, &callee)) {
         return false;
     }
 
-    *result = returned;
-    return true;
+    size_t count = node->as.call.count;
+    Value *arguments = count && count <= SIZE_MAX / sizeof(*arguments)
+        ? malloc(count * sizeof(*arguments)) : NULL;
+    if (count && !arguments) {
+        return execution_error(interpreter, node->token, "Internal Error",
+                               "not enough memory to evaluate arguments");
+    }
+
+    bool success = evaluate_values(interpreter, node->as.call.arguments, arguments);
+    if (success) {
+        switch (builtin) {
+        case BUILTIN_NONE:
+            success = invoke(interpreter, callee.as.closure, arguments, result);
+            break;
+        case BUILTIN_MAP:
+            success = apply_map(interpreter, node->token, arguments, result);
+            break;
+        case BUILTIN_PRINT:
+            success = apply_print(interpreter, node, arguments, result);
+            break;
+        }
+    }
+    free(arguments);
+    return success;
 }
 
 static bool evaluate_expression(Interpreter *interpreter, const AstNode *node, Value *result)
@@ -213,10 +305,15 @@ static bool evaluate_expression(Interpreter *interpreter, const AstNode *node, V
     case AST_BINARY:
         return evaluate_binary(interpreter, node, result);
     case AST_CALL:
-        if (node->as.call.target) {
-            return evaluate_function_call(interpreter, node, result);
-        }
-        return evaluate_print(interpreter, node, result);
+        return evaluate_call(interpreter, node, result);
+    case AST_LIST:
+        return evaluate_list(interpreter, node, result);
+    case AST_LAMBDA:
+        *result = capture(interpreter, node);
+        return true;
+    case AST_REFERENCE:
+        *result = (Value){.type = TYPE_REFERENCE, .as.reference = variable(interpreter, node)};
+        return true;
     default:
         return execution_error(interpreter, node->token, "Internal Error", "expected expression");
     }
@@ -236,12 +333,33 @@ static Flow execute_statements(Interpreter *interpreter, const AstNode *node, Va
 
 static Flow store_variable(Interpreter *interpreter, const AstNode *node, const AstNode *value)
 {
+    Value *destination = variable(interpreter, node);
+    if (node->kind == AST_REF_WRITE) {
+        destination = destination->as.reference;
+    }
+
     Value evaluated;
     if (!evaluate(interpreter, value, &evaluated)) {
         return FLOW_ERROR;
     }
-    *variable(interpreter, node) = evaluated;
+    *destination = evaluated;
     return FLOW_NEXT;
+}
+
+static Flow execute_block(Interpreter *interpreter, const AstNode *node, Value *returned)
+{
+    Environment *parent = interpreter->environment;
+    if (node->scope_slots) {
+        Environment *frame = new_environment(interpreter, parent, node, node->scope_slots, node->token);
+        if (!frame) {
+            return FLOW_ERROR;
+        }
+        interpreter->environment = frame;
+    }
+
+    Flow flow = execute_statements(interpreter, node->as.block.statements, returned);
+    interpreter->environment = parent;
+    return flow;
 }
 
 static Flow execute_statement(Interpreter *interpreter, const AstNode *node, Value *returned)
@@ -249,6 +367,7 @@ static Flow execute_statement(Interpreter *interpreter, const AstNode *node, Val
     Value value;
     switch (node->kind) {
     case AST_FUNCTION:
+        *variable(interpreter, node) = capture(interpreter, node);
         return FLOW_NEXT;
     case AST_RETURN:
         if (node->as.return_statement.value &&
@@ -259,9 +378,10 @@ static Flow execute_statement(Interpreter *interpreter, const AstNode *node, Val
     case AST_LET:
         return store_variable(interpreter, node, node->as.let.initializer);
     case AST_ASSIGN:
+    case AST_REF_WRITE:
         return store_variable(interpreter, node, node->as.assign.value);
     case AST_BLOCK:
-        return execute_statements(interpreter, node->as.block.statements, returned);
+        return execute_block(interpreter, node, returned);
     case AST_IF: {
         if (!evaluate(interpreter, node->as.conditional.condition, &value)) {
             return FLOW_ERROR;
@@ -311,17 +431,18 @@ static Flow execute_statements(Interpreter *interpreter, const AstNode *node, Va
 
 bool interpret(const Ast *ast, size_t slot_count, FILE *output, Diagnostic *diagnostic)
 {
-    Value *globals = slot_count ? calloc(slot_count, sizeof(*globals)) : NULL;
-    if (slot_count && !globals) {
-        *diagnostic = (Diagnostic){
-            ast->statements->token.position, "Internal Error", "not enough memory for variables"
-        };
-        return false;
+    Interpreter interpreter = {.output = output, .diagnostic = diagnostic};
+    if (slot_count) {
+        interpreter.environment = new_environment(&interpreter, NULL, NULL, slot_count,
+                                                  ast->statements->token);
+        if (!interpreter.environment) {
+            arena_destroy(&interpreter.heap);
+            return false;
+        }
     }
 
-    Interpreter interpreter = {.globals = globals, .output = output, .diagnostic = diagnostic};
     Value discarded;
     Flow flow = execute_statements(&interpreter, ast->statements, &discarded);
-    free(globals);
+    arena_destroy(&interpreter.heap);
     return flow != FLOW_ERROR;
 }

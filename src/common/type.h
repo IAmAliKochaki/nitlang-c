@@ -7,6 +7,9 @@ typedef enum {
     TYPE_BOOL,
     TYPE_STRING,
     TYPE_UNIT,
+    TYPE_LIST,
+    TYPE_FUNCTION,
+    TYPE_REFERENCE,
 } Type;
 
 #endif

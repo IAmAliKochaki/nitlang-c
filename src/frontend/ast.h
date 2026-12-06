@@ -8,7 +8,12 @@
 typedef enum {
     AST_LET,
     AST_FUNCTION,
+    AST_LAMBDA,
+    AST_LIST,
+    AST_REFERENCE,
+    AST_REF_WRITE,
     AST_PARAMETER,
+    AST_TYPE,
     AST_RETURN,
     AST_ASSIGN,
     AST_BLOCK,
@@ -21,6 +26,12 @@ typedef enum {
     AST_CALL,
 } AstKind;
 
+typedef enum {
+    BUILTIN_NONE,
+    BUILTIN_PRINT,
+    BUILTIN_MAP,
+} Builtin;
+
 typedef struct AstNode AstNode;
 
 struct AstNode {
@@ -29,23 +40,31 @@ struct AstNode {
     unsigned height;
     /* Resolved by the type checker for variable declarations and uses. */
     size_t binding_slot;
-    bool binding_global;
+    const AstNode *binding_scope;  /* NULL identifies the program scope. */
+    size_t scope_slots;  /* Used by blocks and function parameter scopes. */
     AstNode *next;
     AstNode *allocation_next;
     union {
         struct {
-            Token annotation;
+            AstNode *annotation;
             AstNode *initializer;
         } let;
         struct {
             AstNode *parameters;
-            Token return_annotation;
+            AstNode *return_annotation;
             AstNode *body;
-            size_t local_count;
         } function;
         struct {
-            Token annotation;
+            AstNode *elements;
+            size_t count;
+        } list;
+        struct {
+            AstNode *annotation;
         } parameter;
+        struct {
+            AstNode *parameters;
+            AstNode *inner;
+        } type;
         struct {
             AstNode *value;
         } return_statement;
@@ -74,7 +93,8 @@ struct AstNode {
         struct {
             AstNode *callee;
             AstNode *arguments;
-            const AstNode *target;  /* NULL for the print builtin. */
+            size_t count;
+            Builtin builtin;
         } call;
     } as;
 };

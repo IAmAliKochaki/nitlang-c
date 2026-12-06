@@ -112,6 +112,46 @@ static int precedence(TokenKind kind)
 }
 
 static AstNode *parse_expression(Parser *parser, int minimum, bool multiline);
+static bool parse_parameters(Parser *parser, AstNode **tail);
+static AstNode *parse_list(Parser *parser, Token open);
+
+static AstNode *parse_lambda(Parser *parser, Token keyword, bool multiline)
+{
+    if (!expect(parser, TOKEN_LEFT_PAREN, "expected '(' after 'lambda'")) {
+        return NULL;
+    }
+
+    AstNode *parameters = NULL;
+    if (!parse_parameters(parser, &parameters) ||
+        !expect(parser, TOKEN_RIGHT_PAREN, "expected ')' after parameters") ||
+        !expect(parser, TOKEN_ARROW, "expected '->' after lambda parameters")) {
+        return NULL;
+    }
+
+    skip_newlines(parser);
+    AstNode *body = parse_expression(parser, PRECEDENCE_LOWEST, multiline);
+    if (!body) {
+        return NULL;
+    }
+
+    AstNode *lambda = new_node(parser, AST_LAMBDA, keyword, body->height);
+    if (lambda) {
+        lambda->as.function.parameters = parameters;
+        lambda->as.function.body = body;
+    }
+    return lambda;
+}
+
+static AstNode *parse_reference(Parser *parser)
+{
+    Token name = parser->current;
+    if (!expect(parser, TOKEN_IDENTIFIER, "expected variable name after 'ref'")) {
+        return NULL;
+    }
+
+    return new_node(parser, AST_REFERENCE, name, 0);
+}
+
 
 static AstNode *parse_prefix(Parser *parser, bool multiline)
 {
@@ -126,6 +166,15 @@ static AstNode *parse_prefix(Parser *parser, bool multiline)
     case TOKEN_IDENTIFIER:
         advance(parser);
         return new_node(parser, AST_IDENTIFIER, token, 0);
+    case TOKEN_LAMBDA:
+        advance(parser);
+        return parse_lambda(parser, token, multiline);
+    case TOKEN_REF:
+        advance(parser);
+        return parse_reference(parser);
+    case TOKEN_LEFT_BRACKET:
+        advance(parser);
+        return parse_list(parser, token);
     case TOKEN_MINUS: {
         advance(parser);
         AstNode *operand = parse_expression(parser, PRECEDENCE_PREFIX, multiline);
@@ -152,36 +201,62 @@ static AstNode *parse_prefix(Parser *parser, bool multiline)
     }
 }
 
+static bool parse_items(Parser *parser, TokenKind closing, AstNode **tail,
+                        unsigned *height, size_t *count)
+{
+    skip_newlines(parser);
+    if (parser->current.kind == closing) {
+        return true;
+    }
+
+    for (;;) {
+        AstNode *item = parse_expression(parser, PRECEDENCE_LOWEST, true);
+        if (!item) {
+            return false;
+        }
+        *height = max_height(*height, item->height);
+        ++*count;
+        *tail = item;
+        tail = &item->next;
+        if (parser->current.kind != TOKEN_COMMA) {
+            return true;
+        }
+        advance(parser);
+    }
+}
+
+static AstNode *parse_list(Parser *parser, Token open)
+{
+    AstNode *elements = NULL;
+    unsigned height = 0;
+    size_t count = 0;
+    if (!parse_items(parser, TOKEN_RIGHT_BRACKET, &elements, &height, &count) ||
+        !expect(parser, TOKEN_RIGHT_BRACKET, "expected ']' after list elements")) {
+        return NULL;
+    }
+
+    AstNode *list = new_node(parser, AST_LIST, open, height);
+    if (list) {
+        list->as.list.elements = elements;
+        list->as.list.count = count;
+    }
+    return list;
+}
+
 static AstNode *parse_call(Parser *parser, Token open, AstNode *callee)
 {
     AstNode *arguments = NULL;
-    AstNode **tail = &arguments;
     unsigned height = callee->height;
-
-    skip_newlines(parser);
-    if (parser->current.kind != TOKEN_RIGHT_PAREN) {
-        for (;;) {
-            AstNode *argument = parse_expression(parser, PRECEDENCE_LOWEST, true);
-            if (!argument) {
-                return NULL;
-            }
-            height = max_height(height, argument->height);
-            *tail = argument;
-            tail = &argument->next;
-            if (parser->current.kind != TOKEN_COMMA) {
-                break;
-            }
-            advance(parser);
-        }
-    }
-
-    if (!expect(parser, TOKEN_RIGHT_PAREN, "expected ')' after arguments")) {
+    size_t count = 0;
+    if (!parse_items(parser, TOKEN_RIGHT_PAREN, &arguments, &height, &count) ||
+        !expect(parser, TOKEN_RIGHT_PAREN, "expected ')' after arguments")) {
         return NULL;
     }
     AstNode *call = new_node(parser, AST_CALL, open, height);
     if (call) {
         call->as.call.callee = callee;
         call->as.call.arguments = arguments;
+        call->as.call.count = count;
     }
     return call;
 }
@@ -236,19 +311,89 @@ static AstNode *parse_expression(Parser *parser, int minimum, bool multiline)
     return expression;
 }
 
-static bool parse_annotation(Parser *parser, Token *annotation)
+static AstNode *parse_annotation(Parser *parser);
+
+static AstNode *parse_annotation_body(Parser *parser)
 {
-    *annotation = parser->current;
-    switch (annotation->kind) {
+    Token token = parser->current;
+    AstNode *parameters = NULL;
+    AstNode *inner = NULL;
+
+    switch (token.kind) {
     case TOKEN_INT_TYPE:
     case TOKEN_BOOL_TYPE:
     case TOKEN_STRING_TYPE:
         advance(parser);
-        return true;
-    default:
-        report(parser, PARSE_SYNTAX_ERROR, *annotation, "expected int, bool, or string");
-        return false;
+        break;
+    case TOKEN_LEFT_BRACKET:
+        advance(parser);
+        skip_newlines(parser);
+        inner = parse_annotation(parser);
+        skip_newlines(parser);
+        if (!inner || !expect(parser, TOKEN_RIGHT_BRACKET, "expected ']' after list element type")) {
+            return NULL;
+        }
+        break;
+    case TOKEN_REF:
+        advance(parser);
+        inner = parse_annotation(parser);
+        if (!inner) {
+            return NULL;
+        }
+        break;
+    case TOKEN_LEFT_PAREN: {
+        advance(parser);
+        skip_newlines(parser);
+        AstNode **tail = &parameters;
+        if (parser->current.kind != TOKEN_RIGHT_PAREN) {
+            for (;;) {
+                AstNode *parameter = parse_annotation(parser);
+                if (!parameter) {
+                    return NULL;
+                }
+                *tail = parameter;
+                tail = &parameter->next;
+                skip_newlines(parser);
+                if (parser->current.kind != TOKEN_COMMA) {
+                    break;
+                }
+                advance(parser);
+                skip_newlines(parser);
+            }
+        }
+        if (!expect(parser, TOKEN_RIGHT_PAREN, "expected ')' after function parameter types") ||
+            !expect(parser, TOKEN_ARROW, "expected '->' after function parameter types")) {
+            return NULL;
+        }
+        inner = parse_annotation(parser);
+        if (!inner) {
+            return NULL;
+        }
+        break;
     }
+    default:
+        report(parser, PARSE_SYNTAX_ERROR, token, "expected type annotation");
+        return NULL;
+    }
+
+    AstNode *annotation = new_node(parser, AST_TYPE, token, 0);
+    if (annotation) {
+        annotation->as.type.parameters = parameters;
+        annotation->as.type.inner = inner;
+    }
+    return annotation;
+}
+
+static AstNode *parse_annotation(Parser *parser)
+{
+    if (parser->nesting == MAX_EXPRESSION_DEPTH) {
+        report(parser, PARSE_SYNTAX_ERROR, parser->current, "type annotation is too deeply nested");
+        return NULL;
+    }
+    ++parser->nesting;
+    AstNode *annotation = parse_annotation_body(parser);
+    --parser->nesting;
+    return annotation;
 }
 
 static AstNode *parse_let(Parser *parser)
@@ -259,14 +404,16 @@ static AstNode *parse_let(Parser *parser)
         return NULL;
     }
 
-    Token annotation = {0};
+    AstNode *annotation = NULL;
     if (parser->current.kind == TOKEN_COLON) {
         advance(parser);
-        if (!parse_annotation(parser, &annotation)) {
+        annotation = parse_annotation(parser);
+        if (!annotation) {
             return NULL;
         }
     }
 
+    skip_newlines(parser);
     if (!expect(parser, TOKEN_ASSIGN, "expected '=' in variable declaration")) {
         return NULL;
     }
@@ -323,14 +470,15 @@ static AstNode *parse_block(Parser *parser)
 static AstNode *parse_assignment(Parser *parser, Token name)
 {
     advance(parser);
-    advance(parser);
+    Token operator = advance(parser);
     skip_newlines(parser);
     AstNode *value = parse_expression(parser, PRECEDENCE_LOWEST, false);
     if (!value) {
         return NULL;
     }
 
-    AstNode *assignment = new_node(parser, AST_ASSIGN, name, 0);
+    AstKind kind = operator.kind == TOKEN_ASSIGN ? AST_ASSIGN : AST_REF_WRITE;
+    AstNode *assignment = new_node(parser, kind, name, 0);
     if (assignment) {
         assignment->as.assign.value = value;
     }
@@ -417,8 +565,8 @@ static bool parse_parameters(Parser *parser, AstNode **tail)
         }
 
         skip_newlines(parser);
-        Token annotation;
-        if (!parse_annotation(parser, &annotation)) {
+        AstNode *annotation = parse_annotation(parser);
+        if (!annotation) {
             return false;
         }
 
@@ -454,11 +602,12 @@ static AstNode *parse_function(Parser *parser)
         return NULL;
     }
 
-    Token annotation = {0};
+    AstNode *annotation = NULL;
     skip_newlines(parser);
     if (parser->current.kind == TOKEN_COLON) {
         advance(parser);
-        if (!parse_annotation(parser, &annotation)) {
+        annotation = parse_annotation(parser);
+        if (!annotation) {
             return NULL;
         }
         skip_newlines(parser);
@@ -519,7 +668,8 @@ static AstNode *parse_statement(Parser *parser)
         return parse_block(parser);
     case TOKEN_IDENTIFIER: {
         Lexer lookahead = parser->lexer;
-        if (lexer_next(&lookahead).kind == TOKEN_ASSIGN) {
+        TokenKind next = lexer_next(&lookahead).kind;
+        if (next == TOKEN_ASSIGN || next == TOKEN_WRITE_REFERENCE) {
             return parse_assignment(parser, token);
         }
         break;

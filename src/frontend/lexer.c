@@ -10,6 +10,8 @@ typedef struct {
 static const Keyword keywords[] = {
     {"let", TOKEN_LET},
     {"func", TOKEN_FUNC},
+    {"lambda", TOKEN_LAMBDA},
+    {"ref", TOKEN_REF},
     {"return", TOKEN_RETURN},
     {"if", TOKEN_IF},
     {"then", TOKEN_THEN},
@@ -159,12 +161,16 @@ Token lexer_next(Lexer *lexer)
     case ';': return finish(lexer, token, TOKEN_SEMICOLON);
     case '{': return finish(lexer, token, TOKEN_LEFT_BRACE);
     case '}': return finish(lexer, token, TOKEN_RIGHT_BRACE);
+    case '[': return finish(lexer, token, TOKEN_LEFT_BRACKET);
+    case ']': return finish(lexer, token, TOKEN_RIGHT_BRACKET);
     case '(': return finish(lexer, token, TOKEN_LEFT_PAREN);
     case ')': return finish(lexer, token, TOKEN_RIGHT_PAREN);
     case ',': return finish(lexer, token, TOKEN_COMMA);
-    case ':': return finish(lexer, token, TOKEN_COLON);
+    case ':':
+        return finish(lexer, token, match(lexer, '=') ? TOKEN_WRITE_REFERENCE : TOKEN_COLON);
     case '+': return finish(lexer, token, TOKEN_PLUS);
-    case '-': return finish(lexer, token, TOKEN_MINUS);
+    case '-':
+        return finish(lexer, token, match(lexer, '>') ? TOKEN_ARROW : TOKEN_MINUS);
     case '*': return finish(lexer, token, TOKEN_STAR);
     case '/': return finish(lexer, token, TOKEN_SLASH);
     case '=':

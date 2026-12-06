@@ -1,6 +1,6 @@
 CFLAGS ?= -std=c17 -O2 -Wall -Wextra -Wpedantic
 
-SOURCES = src/main.c src/common/source.c src/frontend/lexer.c \
+SOURCES = src/main.c src/common/source.c src/common/arena.c src/frontend/lexer.c \
           src/frontend/parser.c src/frontend/ast.c \
           src/semantic/typecheck.c src/runtime/value.c src/interpreter/interpreter.c
 OBJECTS = $(patsubst src/%.c,build/%.o,$(SOURCES))
@@ -21,6 +21,7 @@ test: nitlang
 	sh tests/frontend.sh ./nitlang
 	sh tests/interpreter.sh ./nitlang
 	sh tests/functions.sh ./nitlang
+	sh tests/functional.sh ./nitlang
 
 clean:
 	rm -rf build nitlang

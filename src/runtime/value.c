@@ -147,6 +147,16 @@ void value_print(FILE *output, Value value)
         }
         break;
     }
+    case TYPE_LIST:
+        fputc('[', output);
+        for (size_t index = 0; index < value.as.list->count; ++index) {
+            if (index > 0) {
+                fputs(", ", output);
+            }
+            value_print(output, value.as.list->items[index]);
+        }
+        fputc(']', output);
+        break;
     default:
         break;
     }
