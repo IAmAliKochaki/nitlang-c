@@ -156,6 +156,19 @@ static void write_node(FILE *output, const AstNode *node)
         write_token(output, node->token);
         write_annotation(output, node->as.parameter.annotation);
         return;
+    case AST_TRY:
+        fputs("(try ", output);
+        write_node(output, node->as.try_statement.body);
+        fputs(" (catch ", output);
+        write_token(output, node->token);
+        fputc(' ', output);
+        write_node(output, node->as.try_statement.handler);
+        fputc(')', output);
+        break;
+    case AST_THROW:
+        fputs("(throw ", output);
+        write_node(output, node->as.throw_statement.value);
+        break;
     case AST_RETURN:
         fputs("(return", output);
         if (node->as.return_statement.value) {

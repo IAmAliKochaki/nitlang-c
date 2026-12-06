@@ -21,6 +21,8 @@ typedef enum {
     AST_PARAMETER,
     AST_TYPE,
     AST_RETURN,
+    AST_TRY,
+    AST_THROW,
     AST_ASSIGN,
     AST_BLOCK,
     AST_IF,
@@ -93,6 +95,13 @@ struct AstNode {
         struct {
             AstNode *value;
         } return_statement;
+        struct {
+            AstNode *body;
+            AstNode *handler;
+        } try_statement;
+        struct {
+            AstNode *value;
+        } throw_statement;
         struct {
             AstNode *value;
             AstNode *member;

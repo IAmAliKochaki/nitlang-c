@@ -168,6 +168,11 @@ static bool lower_node(Desugar *lowering, AstNode *node)
     case AST_FUNCTION:
     case AST_LAMBDA:
         return lower_node(lowering, node->as.function.body);
+    case AST_TRY:
+        return lower_node(lowering, node->as.try_statement.body) &&
+               lower_node(lowering, node->as.try_statement.handler);
+    case AST_THROW:
+        return lower_node(lowering, node->as.throw_statement.value);
     case AST_RETURN:
         return lower_node(lowering, node->as.return_statement.value);
     case AST_BLOCK:

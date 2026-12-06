@@ -17,12 +17,14 @@ typedef struct {
     Environment *root;
     FILE *output;
     Diagnostic *diagnostic;
+    Token exception;
     unsigned depth;
 } Interpreter;
 
 typedef enum {
     FLOW_NEXT,
     FLOW_RETURN,
+    FLOW_THROW,
     FLOW_ERROR,
 } Flow;
 
@@ -204,7 +206,8 @@ static bool invoke(Interpreter *interpreter, Closure closure, const Value *argum
         success = evaluate(interpreter, function->as.function.body, result);
     } else {
         *result = (Value){.type = TYPE_UNIT};
-        success = execute(interpreter, function->as.function.body, result) != FLOW_ERROR;
+        Flow flow = execute(interpreter, function->as.function.body, result);
+        success = flow == FLOW_NEXT || flow == FLOW_RETURN;
     }
     interpreter->environment = caller;
     return success;
@@ -505,6 +508,12 @@ static bool evaluate(Interpreter *interpreter, const AstNode *node, Value *resul
 
 static Flow execute_statements(Interpreter *interpreter, const AstNode *node, Value *returned);
 
+/* A failed expression can carry a language exception through any call. */
+static Flow failed_expression(const Interpreter *interpreter)
+{
+    return interpreter->exception.kind == TOKEN_STRING ? FLOW_THROW : FLOW_ERROR;
+}
+
 static Flow store_variable(Interpreter *interpreter, const AstNode *node, const AstNode *value)
 {
     Value *destination = variable(interpreter, node);
@@ -514,7 +523,7 @@ static Flow store_variable(Interpreter *interpreter, const AstNode *node, const 
 
     Value evaluated;
     if (!evaluate(interpreter, value, &evaluated)) {
-        return FLOW_ERROR;
+        return failed_expression(interpreter);
     }
     *destination = evaluated;
     return FLOW_NEXT;
@@ -527,7 +536,7 @@ static Flow store_field(Interpreter *interpreter, const AstNode *node)
     Value value;
     if (!read_receiver(interpreter, field, &receiver) ||
         !evaluate(interpreter, node->as.assign.value, &value)) {
-        return FLOW_ERROR;
+        return failed_expression(interpreter);
     }
     receiver->fields[field->binding_slot] = value;
     return FLOW_NEXT;
@@ -549,6 +558,39 @@ static Flow execute_block(Interpreter *interpreter, const AstNode *node, Value *
     return flow;
 }
 
+static Flow execute_throw(Interpreter *interpreter, const AstNode *node)
+{
+    Value value;
+    if (!evaluate(interpreter, node->as.throw_statement.value, &value)) {
+        return failed_expression(interpreter);
+    }
+    interpreter->exception = value.as.string;
+    interpreter->exception.position = node->token.position;
+    return FLOW_THROW;
+}
+
+static Flow execute_try(Interpreter *interpreter, const AstNode *node, Value *returned)
+{
+    Flow flow = execute(interpreter, node->as.try_statement.body, returned);
+    if (flow != FLOW_THROW) {
+        return flow;
+    }
+
+    Token exception = interpreter->exception;
+    interpreter->exception = (Token){0};
+    Environment *parent = interpreter->environment;
+    Environment *handler = new_environment(interpreter, parent, node, node->scope_slots, node->token);
+    if (!handler) {
+        return FLOW_ERROR;
+    }
+
+    handler->cells[node->binding_slot] = (Value){.type = TYPE_STRING, .as.string = exception};
+    interpreter->environment = handler;
+    flow = execute(interpreter, node->as.try_statement.handler, returned);
+    interpreter->environment = parent;
+    return flow;
+}
+
 static Flow execute_statement(Interpreter *interpreter, const AstNode *node, Value *returned)
 {
     Value value;
@@ -558,10 +600,14 @@ static Flow execute_statement(Interpreter *interpreter, const AstNode *node, Val
     case AST_FUNCTION:
         *variable(interpreter, node) = capture(interpreter, node);
         return FLOW_NEXT;
+    case AST_TRY:
+        return execute_try(interpreter, node, returned);
+    case AST_THROW:
+        return execute_throw(interpreter, node);
     case AST_RETURN:
         if (node->as.return_statement.value &&
             !evaluate(interpreter, node->as.return_statement.value, returned)) {
-            return FLOW_ERROR;
+            return failed_expression(interpreter);
         }
         return FLOW_RETURN;
     case AST_LET:
@@ -575,7 +621,7 @@ static Flow execute_statement(Interpreter *interpreter, const AstNode *node, Val
         return execute_block(interpreter, node, returned);
     case AST_IF: {
         if (!evaluate(interpreter, node->as.conditional.condition, &value)) {
-            return FLOW_ERROR;
+            return failed_expression(interpreter);
         }
         const AstNode *branch = value.as.boolean
             ? node->as.conditional.then_block : node->as.conditional.else_block;
@@ -584,7 +630,7 @@ static Flow execute_statement(Interpreter *interpreter, const AstNode *node, Val
     case AST_WHILE:
         for (;;) {
             if (!evaluate(interpreter, node->as.loop.condition, &value)) {
-                return FLOW_ERROR;
+                return failed_expression(interpreter);
             }
             if (!value.as.boolean) {
                 return FLOW_NEXT;
@@ -595,7 +641,7 @@ static Flow execute_statement(Interpreter *interpreter, const AstNode *node, Val
             }
         }
     default:
-        return evaluate(interpreter, node, &value) ? FLOW_NEXT : FLOW_ERROR;
+        return evaluate(interpreter, node, &value) ? FLOW_NEXT : failed_expression(interpreter);
     }
 }
 
@@ -620,8 +666,10 @@ static Flow execute_statements(Interpreter *interpreter, const AstNode *node, Va
     return FLOW_NEXT;
 }
 
-bool interpret(const Ast *ast, size_t slot_count, FILE *output, Diagnostic *diagnostic)
+bool interpret(const Ast *ast, size_t slot_count, FILE *output, Diagnostic *diagnostic,
+               Token *uncaught_exception)
 {
+    *uncaught_exception = (Token){0};
     Interpreter interpreter = {.output = output, .diagnostic = diagnostic};
     if (slot_count) {
         interpreter.environment = new_environment(&interpreter, NULL, NULL, slot_count,
@@ -635,6 +683,11 @@ bool interpret(const Ast *ast, size_t slot_count, FILE *output, Diagnostic *diag
 
     Value discarded;
     Flow flow = execute_statements(&interpreter, ast->statements, &discarded);
+    if (flow == FLOW_THROW) {
+        Token exception = interpreter.exception;
+        *diagnostic = (Diagnostic){exception.position, "Runtime Error", "uncaught exception"};
+        *uncaught_exception = exception;
+    }
     arena_destroy(&interpreter.heap);
-    return flow != FLOW_ERROR;
+    return flow == FLOW_NEXT;
 }

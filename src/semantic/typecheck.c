@@ -650,11 +650,79 @@ static const CheckedType *check_expression(Checker *checker, const Scope *scope,
     }
 }
 
+/* Calls and constructors may propagate exceptions from code outside this
+   subtree. Evaluating a lambda or a declaration does not execute its body. */
+static bool can_throw(const AstNode *node)
+{
+    if (!node) {
+        return false;
+    }
+
+    switch (node->kind) {
+    case AST_THROW:
+    case AST_NEW:
+        return true;
+    case AST_CALL:
+        if (node->as.call.builtin != BUILTIN_PRINT) {
+            return true;
+        }
+        for (const AstNode *argument = node->as.call.arguments; argument; argument = argument->next) {
+            if (can_throw(argument)) {
+                return true;
+            }
+        }
+        return false;
+    case AST_TRY:
+        return can_throw(node->as.try_statement.body) && can_throw(node->as.try_statement.handler);
+    case AST_BLOCK:
+        for (const AstNode *statement = node->as.block.statements;
+             statement; statement = statement->next) {
+            if (can_throw(statement)) {
+                return true;
+            }
+        }
+        return false;
+    case AST_LIST:
+        for (const AstNode *item = node->as.list.elements; item; item = item->next) {
+            if (can_throw(item)) {
+                return true;
+            }
+        }
+        return false;
+    case AST_RETURN:
+        return can_throw(node->as.return_statement.value);
+    case AST_LET:
+        return can_throw(node->as.let.initializer);
+    case AST_FIELD_ASSIGN:
+        return can_throw(node->as.assign.member) || can_throw(node->as.assign.value);
+    case AST_ASSIGN:
+    case AST_REF_WRITE:
+        return can_throw(node->as.assign.value);
+    case AST_MEMBER:
+        return can_throw(node->as.member.receiver);
+    case AST_IF:
+        return can_throw(node->as.conditional.condition) ||
+               can_throw(node->as.conditional.then_block) || can_throw(node->as.conditional.else_block);
+    case AST_IF_EXPRESSION:
+        return can_throw(node->as.if_expression.condition) ||
+               can_throw(node->as.if_expression.when_true) || can_throw(node->as.if_expression.when_false);
+    case AST_WHILE:
+        return can_throw(node->as.loop.condition) || can_throw(node->as.loop.body);
+    case AST_UNARY:
+        return can_throw(node->as.unary.operand);
+    case AST_BINARY:
+        return can_throw(node->as.binary.left) || can_throw(node->as.binary.right);
+    default:
+        return false;
+    }
+}
+
 /* True if execution can continue after this statement. */
 static bool can_fall_through(const AstNode *node)
 {
     switch (node->kind) {
     case AST_RETURN:
+    case AST_THROW:
         return false;
     case AST_BLOCK:
         for (const AstNode *statement = node->as.block.statements;
@@ -664,6 +732,10 @@ static bool can_fall_through(const AstNode *node)
             }
         }
         return true;
+    case AST_TRY:
+        return can_fall_through(node->as.try_statement.body) ||
+               (can_throw(node->as.try_statement.body) &&
+                can_fall_through(node->as.try_statement.handler));
     case AST_IF: {
         const AstNode *condition = node->as.conditional.condition;
         const AstNode *otherwise = node->as.conditional.else_block;
@@ -698,6 +770,9 @@ static bool returns_value(const AstNode *node)
             }
         }
         return false;
+    case AST_TRY:
+        return returns_value(node->as.try_statement.body) ||
+               returns_value(node->as.try_statement.handler);
     case AST_IF: {
         const AstNode *otherwise = node->as.conditional.else_block;
         return returns_value(node->as.conditional.then_block) ||
@@ -1016,6 +1091,34 @@ static bool check_statements(Checker *checker, Scope *scope, AstNode *statement)
     return true;
 }
 
+static bool check_try(Checker *checker, Scope *scope, AstNode *node)
+{
+    if (!check_statement(checker, scope, node->as.try_statement.body)) {
+        return false;
+    }
+
+    Scope handler = {.parent = scope, .owner = node};
+    if (!define(checker, &handler, node, &string_type)) {
+        return false;
+    }
+    node->scope_slots = handler.slots;
+    return check_statement(checker, &handler, node->as.try_statement.handler);
+}
+
+static bool check_throw(Checker *checker, const Scope *scope, AstNode *node)
+{
+    AstNode *value = node->as.throw_statement.value;
+    const CheckedType *type = check_expression(checker, scope, value);
+    if (!type) {
+        return false;
+    }
+    if (type != &string_type) {
+        type_error(checker, value->token, "'throw' requires a string value");
+        return false;
+    }
+    return true;
+}
+
 static bool check_statement(Checker *checker, Scope *scope, AstNode *node)
 {
     switch (node->kind) {
@@ -1025,6 +1128,10 @@ static bool check_statement(Checker *checker, Scope *scope, AstNode *node)
         return check_class(checker, scope, node);
     case AST_RETURN:
         return check_return(checker, scope, node);
+    case AST_TRY:
+        return check_try(checker, scope, node);
+    case AST_THROW:
+        return check_throw(checker, scope, node);
     case AST_LET:
         return check_let(checker, scope, node);
     case AST_ASSIGN:

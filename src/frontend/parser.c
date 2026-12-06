@@ -854,6 +854,53 @@ static AstNode *parse_return(Parser *parser)
     return node;
 }
 
+static AstNode *parse_try(Parser *parser)
+{
+    advance(parser);
+    skip_newlines(parser);
+    AstNode *body = parse_block(parser);
+    if (!body) {
+        return NULL;
+    }
+
+    skip_newlines(parser);
+    if (!expect(parser, TOKEN_CATCH, "expected 'catch' after try block")) {
+        return NULL;
+    }
+    Token name = parser->current;
+    if (!expect(parser, TOKEN_IDENTIFIER, "expected exception name after 'catch'")) {
+        return NULL;
+    }
+
+    skip_newlines(parser);
+    AstNode *handler = parse_block(parser);
+    if (!handler) {
+        return NULL;
+    }
+
+    AstNode *node = new_node(parser, AST_TRY, name, 0);
+    if (node) {
+        node->as.try_statement.body = body;
+        node->as.try_statement.handler = handler;
+    }
+    return node;
+}
+
+static AstNode *parse_throw(Parser *parser)
+{
+    Token keyword = advance(parser);
+    AstNode *value = parse_expression(parser, PRECEDENCE_LOWEST, false);
+    if (!value) {
+        return NULL;
+    }
+
+    AstNode *node = new_node(parser, AST_THROW, keyword, 0);
+    if (node) {
+        node->as.throw_statement.value = value;
+    }
+    return node;
+}
+
 static AstNode *parse_statement(Parser *parser)
 {
     Token token = parser->current;
@@ -866,6 +913,10 @@ static AstNode *parse_statement(Parser *parser)
         return parse_class(parser);
     case TOKEN_RETURN:
         return parse_return(parser);
+    case TOKEN_TRY:
+        return parse_try(parser);
+    case TOKEN_THROW:
+        return parse_throw(parser);
     case TOKEN_IF:
         return parse_if(parser);
     case TOKEN_WHILE:

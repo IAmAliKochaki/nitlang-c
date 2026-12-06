@@ -28,6 +28,7 @@ int main(int argc, char **argv)
     Ast ast;
     ParseResult result = parse_source(&source, &ast);
     Diagnostic diagnostic = {0};
+    Token uncaught_exception = {0};
     bool success = false;
     if (result.status != PARSE_OK) {
         const char *category = result.status == PARSE_SYNTAX_ERROR
@@ -43,13 +44,18 @@ int main(int argc, char **argv)
         } else {
             size_t slot_count;
             success = typecheck(&ast, &slot_count, &diagnostic) &&
-                      interpret(&ast, slot_count, stdout, &diagnostic);
+                      interpret(&ast, slot_count, stdout, &diagnostic, &uncaught_exception);
         }
     }
 
     if (!success) {
-        fprintf(stderr, "%s:%zu:%zu: %s: %s\n", path, diagnostic.position.line,
+        fprintf(stderr, "%s:%zu:%zu: %s: %s", path, diagnostic.position.line,
                 diagnostic.position.column, diagnostic.category, diagnostic.message);
+        if (uncaught_exception.kind == TOKEN_STRING) {
+            fputs(": ", stderr);
+            fwrite(uncaught_exception.text, 1, uncaught_exception.length, stderr);
+        }
+        fputc('\n', stderr);
     } else if (fflush(stdout) != 0) {
         fprintf(stderr, "%s: Runtime Error: could not write output\n", path);
         success = false;
