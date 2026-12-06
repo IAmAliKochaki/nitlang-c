@@ -20,6 +20,7 @@ build/%.o: src/%.c
 test: nitlang
 	sh tests/frontend.sh ./nitlang
 	sh tests/interpreter.sh ./nitlang
+	sh tests/functions.sh ./nitlang
 
 clean:
 	rm -rf build nitlang

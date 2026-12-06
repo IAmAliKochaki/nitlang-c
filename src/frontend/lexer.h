@@ -14,6 +14,8 @@ typedef enum {
     TOKEN_TRUE,
     TOKEN_FALSE,
     TOKEN_LET,
+    TOKEN_FUNC,
+    TOKEN_RETURN,
     TOKEN_IF,
     TOKEN_THEN,
     TOKEN_ELSE,

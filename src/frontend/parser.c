@@ -236,6 +236,21 @@ static AstNode *parse_expression(Parser *parser, int minimum, bool multiline)
     return expression;
 }
 
+static bool parse_annotation(Parser *parser, Token *annotation)
+{
+    *annotation = parser->current;
+    switch (annotation->kind) {
+    case TOKEN_INT_TYPE:
+    case TOKEN_BOOL_TYPE:
+    case TOKEN_STRING_TYPE:
+        advance(parser);
+        return true;
+    default:
+        report(parser, PARSE_SYNTAX_ERROR, *annotation, "expected int, bool, or string");
+        return false;
+    }
+}
+
 static AstNode *parse_let(Parser *parser)
 {
     advance(parser);
@@ -247,15 +262,7 @@ static AstNode *parse_let(Parser *parser)
     Token annotation = {0};
     if (parser->current.kind == TOKEN_COLON) {
         advance(parser);
-        annotation = parser->current;
-        switch (annotation.kind) {
-        case TOKEN_INT_TYPE:
-        case TOKEN_BOOL_TYPE:
-        case TOKEN_STRING_TYPE:
-            advance(parser);
-            break;
-        default:
-            report(parser, PARSE_SYNTAX_ERROR, annotation, "expected int, bool, or string");
+        if (!parse_annotation(parser, &annotation)) {
             return NULL;
         }
     }
@@ -392,12 +399,118 @@ static AstNode *parse_while(Parser *parser)
     return loop;
 }
 
+static bool parse_parameters(Parser *parser, AstNode **tail)
+{
+    skip_newlines(parser);
+    if (parser->current.kind == TOKEN_RIGHT_PAREN) {
+        return true;
+    }
+
+    for (;;) {
+        Token name = parser->current;
+        if (!expect(parser, TOKEN_IDENTIFIER, "expected parameter name")) {
+            return false;
+        }
+        skip_newlines(parser);
+        if (!expect(parser, TOKEN_COLON, "expected ':' after parameter name")) {
+            return false;
+        }
+
+        skip_newlines(parser);
+        Token annotation;
+        if (!parse_annotation(parser, &annotation)) {
+            return false;
+        }
+
+        AstNode *parameter = new_node(parser, AST_PARAMETER, name, 0);
+        if (!parameter) {
+            return false;
+        }
+        parameter->as.parameter.annotation = annotation;
+        *tail = parameter;
+        tail = &parameter->next;
+
+        skip_newlines(parser);
+        if (parser->current.kind != TOKEN_COMMA) {
+            return true;
+        }
+        advance(parser);
+        skip_newlines(parser);
+    }
+}
+
+static AstNode *parse_function(Parser *parser)
+{
+    advance(parser);
+    Token name = parser->current;
+    if (!expect(parser, TOKEN_IDENTIFIER, "expected function name after 'func'") ||
+        !expect(parser, TOKEN_LEFT_PAREN, "expected '(' after function name")) {
+        return NULL;
+    }
+
+    AstNode *parameters = NULL;
+    if (!parse_parameters(parser, &parameters) ||
+        !expect(parser, TOKEN_RIGHT_PAREN, "expected ')' after parameters")) {
+        return NULL;
+    }
+
+    Token annotation = {0};
+    skip_newlines(parser);
+    if (parser->current.kind == TOKEN_COLON) {
+        advance(parser);
+        if (!parse_annotation(parser, &annotation)) {
+            return NULL;
+        }
+        skip_newlines(parser);
+    }
+    if (!expect(parser, TOKEN_ASSIGN, "expected '=' before function body")) {
+        return NULL;
+    }
+
+    skip_newlines(parser);
+    AstNode *body = parse_block(parser);
+    if (!body) {
+        return NULL;
+    }
+
+    AstNode *function = new_node(parser, AST_FUNCTION, name, 0);
+    if (function) {
+        function->as.function.parameters = parameters;
+        function->as.function.return_annotation = annotation;
+        function->as.function.body = body;
+    }
+    return function;
+}
+
+static AstNode *parse_return(Parser *parser)
+{
+    Token keyword = advance(parser);
+    AstNode *value = NULL;
+    if (!at_separator(parser) && parser->current.kind != TOKEN_RIGHT_BRACE &&
+        parser->current.kind != TOKEN_EOF) {
+        value = parse_expression(parser, PRECEDENCE_LOWEST, false);
+        if (!value) {
+            return NULL;
+        }
+    }
+
+    AstNode *node = new_node(parser, AST_RETURN, keyword, 0);
+    if (node) {
+        node->as.return_statement.value = value;
+    }
+    return node;
+}
+
 static AstNode *parse_statement(Parser *parser)
 {
     Token token = parser->current;
     switch (token.kind) {
     case TOKEN_LET:
         return parse_let(parser);
+    case TOKEN_FUNC:
+        return parse_function(parser);
+    case TOKEN_RETURN:
+        return parse_return(parser);
     case TOKEN_IF:
         return parse_if(parser);
     case TOKEN_WHILE:

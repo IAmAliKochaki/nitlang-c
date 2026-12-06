@@ -5,10 +5,20 @@
 #include "value.h"
 
 typedef struct {
-    Value *slots;
+    Value *globals;
+    Value *locals;
     FILE *output;
     Diagnostic *diagnostic;
+    unsigned depth;
 } Interpreter;
+
+typedef enum {
+    FLOW_NEXT,
+    FLOW_RETURN,
+    FLOW_ERROR,
+} Flow;
+
+enum { MAX_EXECUTION_DEPTH = 1024 };
 
 static bool execution_error(Interpreter *interpreter, Token token,
                             const char *category, const char *message)
@@ -17,7 +27,24 @@ static bool execution_error(Interpreter *interpreter, Token token,
     return false;
 }
 
+static bool enter_node(Interpreter *interpreter, Token token)
+{
+    if (interpreter->depth == MAX_EXECUTION_DEPTH) {
+        return execution_error(interpreter, token, "Runtime Error",
+                               "execution nesting limit exceeded");
+    }
+    ++interpreter->depth;
+    return true;
+}
+
+static Value *variable(Interpreter *interpreter, const AstNode *node)
+{
+    Value *slots = node->binding_global ? interpreter->globals : interpreter->locals;
+    return &slots[node->binding_slot];
+}
+
 static bool evaluate(Interpreter *interpreter, const AstNode *node, Value *result);
+static Flow execute(Interpreter *interpreter, const AstNode *node, Value *returned);
 
 static bool evaluate_integer(Interpreter *interpreter, Token token, bool negative,
                              Value *result)
@@ -138,86 +165,163 @@ static bool evaluate_print(Interpreter *interpreter, const AstNode *node, Value 
     return true;
 }
 
-static bool evaluate(Interpreter *interpreter, const AstNode *node, Value *result)
+static bool evaluate_function_call(Interpreter *interpreter, const AstNode *call,
+                                   Value *result)
+{
+    const AstNode *function = call->as.call.target;
+    size_t count = function->as.function.local_count;
+    Value *locals = count ? calloc(count, sizeof(*locals)) : NULL;
+    if (count && !locals) {
+        return execution_error(interpreter, call->token, "Internal Error",
+                               "not enough memory for function locals");
+    }
+
+    /* Evaluate arguments left to right with the caller's locals still active. */
+    const AstNode *argument = call->as.call.arguments;
+    for (const AstNode *parameter = function->as.function.parameters;
+         parameter; parameter = parameter->next, argument = argument->next) {
+        if (!evaluate(interpreter, argument, &locals[parameter->binding_slot])) {
+            free(locals);
+            return false;
+        }
+    }
+
+    Value *caller_locals = interpreter->locals;
+    interpreter->locals = locals;
+    Value returned = {.type = TYPE_UNIT};
+    Flow flow = execute(interpreter, function->as.function.body, &returned);
+    interpreter->locals = caller_locals;
+    free(locals);
+    if (flow == FLOW_ERROR) {
+        return false;
+    }
+
+    *result = returned;
+    return true;
+}
+
+static bool evaluate_expression(Interpreter *interpreter, const AstNode *node, Value *result)
 {
     switch (node->kind) {
     case AST_LITERAL:
         return evaluate_literal(interpreter, node->token, result);
     case AST_IDENTIFIER:
-        *result = interpreter->slots[node->binding_slot];
+        *result = *variable(interpreter, node);
         return true;
     case AST_UNARY:
         return evaluate_unary(interpreter, node, result);
     case AST_BINARY:
         return evaluate_binary(interpreter, node, result);
     case AST_CALL:
+        if (node->as.call.target) {
+            return evaluate_function_call(interpreter, node, result);
+        }
         return evaluate_print(interpreter, node, result);
     default:
         return execution_error(interpreter, node->token, "Internal Error", "expected expression");
     }
 }
 
-static bool execute_statements(Interpreter *interpreter, const AstNode *node);
+static bool evaluate(Interpreter *interpreter, const AstNode *node, Value *result)
+{
+    if (!enter_node(interpreter, node->token)) {
+        return false;
+    }
+    bool success = evaluate_expression(interpreter, node, result);
+    --interpreter->depth;
+    return success;
+}
 
-static bool execute(Interpreter *interpreter, const AstNode *node)
+static Flow execute_statements(Interpreter *interpreter, const AstNode *node, Value *returned);
+
+static Flow store_variable(Interpreter *interpreter, const AstNode *node, const AstNode *value)
+{
+    Value evaluated;
+    if (!evaluate(interpreter, value, &evaluated)) {
+        return FLOW_ERROR;
+    }
+    *variable(interpreter, node) = evaluated;
+    return FLOW_NEXT;
+}
+
+static Flow execute_statement(Interpreter *interpreter, const AstNode *node, Value *returned)
 {
     Value value;
     switch (node->kind) {
+    case AST_FUNCTION:
+        return FLOW_NEXT;
+    case AST_RETURN:
+        if (node->as.return_statement.value &&
+            !evaluate(interpreter, node->as.return_statement.value, returned)) {
+            return FLOW_ERROR;
+        }
+        return FLOW_RETURN;
     case AST_LET:
-        return evaluate(interpreter, node->as.let.initializer,
-                        &interpreter->slots[node->binding_slot]);
+        return store_variable(interpreter, node, node->as.let.initializer);
     case AST_ASSIGN:
-        return evaluate(interpreter, node->as.assign.value,
-                        &interpreter->slots[node->binding_slot]);
+        return store_variable(interpreter, node, node->as.assign.value);
     case AST_BLOCK:
-        return execute_statements(interpreter, node->as.block.statements);
+        return execute_statements(interpreter, node->as.block.statements, returned);
     case AST_IF: {
         if (!evaluate(interpreter, node->as.conditional.condition, &value)) {
-            return false;
+            return FLOW_ERROR;
         }
         const AstNode *branch = value.as.boolean
             ? node->as.conditional.then_block : node->as.conditional.else_block;
-        return !branch || execute(interpreter, branch);
+        return branch ? execute(interpreter, branch, returned) : FLOW_NEXT;
     }
     case AST_WHILE:
         for (;;) {
             if (!evaluate(interpreter, node->as.loop.condition, &value)) {
-                return false;
+                return FLOW_ERROR;
             }
             if (!value.as.boolean) {
-                return true;
+                return FLOW_NEXT;
             }
-            if (!execute(interpreter, node->as.loop.body)) {
-                return false;
+            Flow flow = execute(interpreter, node->as.loop.body, returned);
+            if (flow != FLOW_NEXT) {
+                return flow;
             }
         }
     default:
-        return evaluate(interpreter, node, &value);
+        return evaluate(interpreter, node, &value) ? FLOW_NEXT : FLOW_ERROR;
     }
 }
 
-static bool execute_statements(Interpreter *interpreter, const AstNode *node)
+static Flow execute(Interpreter *interpreter, const AstNode *node, Value *returned)
+{
+    if (!enter_node(interpreter, node->token)) {
+        return FLOW_ERROR;
+    }
+    Flow flow = execute_statement(interpreter, node, returned);
+    --interpreter->depth;
+    return flow;
+}
+
+static Flow execute_statements(Interpreter *interpreter, const AstNode *node, Value *returned)
 {
     for (; node; node = node->next) {
-        if (!execute(interpreter, node)) {
-            return false;
+        Flow flow = execute(interpreter, node, returned);
+        if (flow != FLOW_NEXT) {
+            return flow;
         }
     }
-    return true;
+    return FLOW_NEXT;
 }
 
 bool interpret(const Ast *ast, size_t slot_count, FILE *output, Diagnostic *diagnostic)
 {
-    Value *slots = slot_count ? calloc(slot_count, sizeof(*slots)) : NULL;
-    if (slot_count && !slots) {
+    Value *globals = slot_count ? calloc(slot_count, sizeof(*globals)) : NULL;
+    if (slot_count && !globals) {
         *diagnostic = (Diagnostic){
             ast->statements->token.position, "Internal Error", "not enough memory for variables"
         };
         return false;
     }
 
-    Interpreter interpreter = {slots, output, diagnostic};
-    bool success = execute_statements(&interpreter, ast->statements);
-    free(slots);
-    return success;
+    Interpreter interpreter = {.globals = globals, .output = output, .diagnostic = diagnostic};
+    Value discarded;
+    Flow flow = execute_statements(&interpreter, ast->statements, &discarded);
+    free(globals);
+    return flow != FLOW_ERROR;
 }

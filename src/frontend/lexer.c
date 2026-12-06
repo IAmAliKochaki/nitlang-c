@@ -9,6 +9,8 @@ typedef struct {
 
 static const Keyword keywords[] = {
     {"let", TOKEN_LET},
+    {"func", TOKEN_FUNC},
+    {"return", TOKEN_RETURN},
     {"if", TOKEN_IF},
     {"then", TOKEN_THEN},
     {"else", TOKEN_ELSE},

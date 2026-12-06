@@ -30,18 +30,50 @@ static void write_token(FILE *output, Token token)
     fwrite(token.text, 1, token.length, output);
 }
 
+static void write_annotation(FILE *output, Token annotation)
+{
+    if (annotation.kind != TOKEN_EOF) {
+        fputc(':', output);
+        write_token(output, annotation);
+    }
+}
+
 static void write_node(FILE *output, const AstNode *node)
 {
     switch (node->kind) {
     case AST_LET:
         fputs("(let ", output);
         write_token(output, node->token);
-        if (node->as.let.annotation.kind != TOKEN_EOF) {
-            fputc(':', output);
-            write_token(output, node->as.let.annotation);
-        }
+        write_annotation(output, node->as.let.annotation);
         fputc(' ', output);
         write_node(output, node->as.let.initializer);
+        break;
+    case AST_FUNCTION:
+        fputs("(func ", output);
+        write_token(output, node->token);
+        fputs(" (", output);
+        for (const AstNode *parameter = node->as.function.parameters;
+             parameter; parameter = parameter->next) {
+            if (parameter != node->as.function.parameters) {
+                fputc(' ', output);
+            }
+            write_node(output, parameter);
+        }
+        fputc(')', output);
+        write_annotation(output, node->as.function.return_annotation);
+        fputc(' ', output);
+        write_node(output, node->as.function.body);
+        break;
+    case AST_PARAMETER:
+        write_token(output, node->token);
+        write_annotation(output, node->as.parameter.annotation);
+        return;
+    case AST_RETURN:
+        fputs("(return", output);
+        if (node->as.return_statement.value) {
+            fputc(' ', output);
+            write_node(output, node->as.return_statement.value);
+        }
         break;
     case AST_ASSIGN:
         fputs("(= ", output);
