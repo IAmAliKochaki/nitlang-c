@@ -1,0 +1,27 @@
+# Build output
+/build/
+/nitlang
+/nitlang.exe
+*.o
+*.obj
+*.d
+*.a
+*.so
+*.dylib
+*.dll
+
+# Debug and coverage output
+*.dSYM/
+*.gcno
+*.gcda
+*.gcov
+/coverage/
+/compile_commands.json
+
+# Editor and OS files
+/.vscode/
+/.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
