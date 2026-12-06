@@ -15,6 +15,8 @@ typedef enum {
     AST_FIELD_ASSIGN,
     AST_THIS,
     AST_LAMBDA,
+    AST_MATCH,
+    AST_MATCH_ARM,
     AST_LIST,
     AST_REFERENCE,
     AST_REF_WRITE,
@@ -85,6 +87,15 @@ struct AstNode {
             AstNode *elements;
             size_t count;
         } list;
+        struct {
+            AstNode *subject;
+            AstNode *arms;
+            size_t count;
+        } match_expression;
+        struct {
+            AstNode *body;
+            bool negative;
+        } match_arm;
         struct {
             AstNode *annotation;
         } parameter;

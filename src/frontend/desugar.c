@@ -150,6 +150,11 @@ static bool lower_node(Desugar *lowering, AstNode *node)
         return lower_node(lowering, node->as.if_expression.condition) &&
                lower_node(lowering, node->as.if_expression.when_true) &&
                lower_node(lowering, node->as.if_expression.when_false);
+    case AST_MATCH:
+        return lower_node(lowering, node->as.match_expression.subject) &&
+               lower_nodes(lowering, node->as.match_expression.arms);
+    case AST_MATCH_ARM:
+        return lower_node(lowering, node->as.match_arm.body);
     case AST_CLASS:
         return lower_nodes(lowering, node->as.class_decl.members);
     case AST_NEW:

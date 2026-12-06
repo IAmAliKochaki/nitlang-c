@@ -2,6 +2,8 @@
 
 #include <inttypes.h>
 
+#include "heap.h"
+
 static const char overflow[] = "integer overflow";
 
 static bool value_parse_int(Token token, bool negative, int64_t *result)
@@ -120,7 +122,7 @@ static bool string_equal(Token first, Token second)
     }
 }
 
-static bool value_equal(Value left, Value right)
+bool value_equal(Value left, Value right)
 {
     switch (left.type) {
     case TYPE_INT: return left.as.integer == right.as.integer;

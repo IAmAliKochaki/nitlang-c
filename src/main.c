@@ -14,10 +14,11 @@ int main(int argc, char **argv)
     bool dump_ast = argc == 3 && strcmp(argv[1], "--ast") == 0;
     bool dump_core = argc == 3 && strcmp(argv[1], "--core-ast") == 0;
     bool dump_bytecode = argc == 3 && strcmp(argv[1], "--bytecode") == 0;
+    bool show_gc = argc == 3 && strcmp(argv[1], "--gc-stats") == 0;
     bool run_vm = argc == 3 && strcmp(argv[1], "--vm") == 0;
     bool run = argc == 2 && argv[1][0] != '-';
-    if (!dump_ast && !dump_core && !dump_bytecode && !run_vm && !run) {
-        fprintf(stderr, "Usage: %s [--ast | --core-ast | --bytecode | --vm] FILE.nit\n", argv[0]);
+    if (!dump_ast && !dump_core && !dump_bytecode && !show_gc && !run_vm && !run) {
+        fprintf(stderr, "Usage: %s [--ast | --core-ast | --bytecode | --vm | --gc-stats] FILE.nit\n", argv[0]);
         return 2;
     }
 
@@ -48,8 +49,14 @@ int main(int argc, char **argv)
         } else {
             size_t slot_count;
             if (typecheck(&ast, &slot_count, &diagnostic)) {
-                if (run) {
-                    success = interpret(&ast, slot_count, stdout, &diagnostic, &uncaught_exception);
+                if (run || show_gc) {
+                    GcStats stats;
+                    success = interpret(&ast, slot_count, stdout, &diagnostic, &uncaught_exception,
+                                        show_gc ? &stats : NULL);
+                    if (show_gc && success) {
+                        fprintf(stderr, "GC collections=%zu reclaimed=%zu heap_bytes=%zu peak_bytes=%zu\n",
+                                stats.collections, stats.reclaimed, stats.live_bytes, stats.peak_bytes);
+                    }
                 } else {
                     Bytecode bytecode;
                     if (compile_bytecode(&ast, slot_count, &bytecode, &diagnostic)) {

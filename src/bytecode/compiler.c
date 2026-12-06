@@ -115,6 +115,8 @@ static bool compile_expression(Compiler *compiler, const AstNode *node)
         return compile_conditional(compiler, node->as.if_expression.condition,
                                    node->as.if_expression.when_true,
                                    node->as.if_expression.when_false, compile_expression);
+    case AST_MATCH:
+        return report(compiler, position, "Bytecode Error", "match is outside the VM subset");
     default:
         return report(compiler, position, "Bytecode Error", "expression is outside the VM subset");
     }

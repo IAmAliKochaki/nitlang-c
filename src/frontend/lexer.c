@@ -15,6 +15,7 @@ static const Keyword keywords[] = {
     {"new", TOKEN_NEW},
     {"this", TOKEN_THIS},
     {"lambda", TOKEN_LAMBDA},
+    {"match", TOKEN_MATCH},
     {"ref", TOKEN_REF},
     {"return", TOKEN_RETURN},
     {"try", TOKEN_TRY},

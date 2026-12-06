@@ -2,19 +2,8 @@
 
 #include <stdlib.h>
 
-#include "arena.h"
-#include "value.h"
-
-struct Environment {
-    Environment *parent;
-    const AstNode *owner;
-    Value cells[];
-};
-
 typedef struct {
-    Arena heap;
-    Environment *environment;
-    Environment *root;
+    Heap heap;
     FILE *output;
     Diagnostic *diagnostic;
     Token exception;
@@ -47,49 +36,43 @@ static bool enter_node(Interpreter *interpreter, Token token)
     return true;
 }
 
-static Value *variable(Interpreter *interpreter, const AstNode *node)
+static Reference location(Interpreter *interpreter, const AstNode *node)
 {
-    Environment *frame = interpreter->environment;
+    Environment *frame = interpreter->heap.current;
     while (frame->owner != node->binding_scope) {
         frame = frame->parent;
     }
-    return &frame->cells[node->binding_slot];
+    return (Reference){.environment = frame, .slot = node->binding_slot};
+}
+
+static Value *cell(Reference reference)
+{
+    return &reference.environment->cells[reference.slot];
 }
 
 static Environment *new_environment(Interpreter *interpreter, Environment *parent,
                                     const AstNode *owner, size_t count, Token token)
 {
-    Environment *frame = NULL;
-    if (count <= (SIZE_MAX - sizeof(*frame)) / sizeof(frame->cells[0])) {
-        frame = arena_alloc(&interpreter->heap, sizeof(*frame) + count * sizeof(frame->cells[0]));
-    }
+    Environment *frame = heap_new_environment(&interpreter->heap, parent, owner, count);
     if (!frame) {
         execution_error(interpreter, token, "Internal Error", "not enough memory for variable storage");
-        return NULL;
     }
-    frame->parent = parent;
-    frame->owner = owner;
     return frame;
 }
 
 static List *new_list(Interpreter *interpreter, size_t count, Token token)
 {
-    List *list = NULL;
-    if (count <= (SIZE_MAX - sizeof(*list)) / sizeof(list->items[0])) {
-        list = arena_alloc(&interpreter->heap, sizeof(*list) + count * sizeof(list->items[0]));
-    }
+    List *list = heap_new_list(&interpreter->heap, count);
     if (!list) {
         execution_error(interpreter, token, "Internal Error", "not enough memory for a list");
-        return NULL;
     }
-    list->count = count;
     return list;
 }
 
 static Value capture(const Interpreter *interpreter, const AstNode *node)
 {
     return (Value){.type = TYPE_FUNCTION, .as.closure = {
-        .function = node, .environment = interpreter->environment
+        .function = node, .environment = interpreter->heap.current
     }};
 }
 
@@ -128,6 +111,7 @@ static bool evaluate_binary(Interpreter *interpreter, const AstNode *node, Value
     return !error || execution_error(interpreter, node->token, "Runtime Error", error);
 }
 
+/* Callers pin the callable and arguments before a frame can allocate. */
 static bool invoke(Interpreter *interpreter, Closure closure, const Value *arguments,
                    Value *result)
 {
@@ -150,8 +134,10 @@ static bool invoke(Interpreter *interpreter, Closure closure, const Value *argum
         frame->cells[parameter->binding_slot] = arguments[index++];
     }
 
-    Environment *caller = interpreter->environment;
-    interpreter->environment = frame;
+    Environment *caller = interpreter->heap.current;
+    HeapRoot caller_root = {.object = heap_environment_header(caller)};
+    heap_pin(&interpreter->heap, &caller_root);
+    interpreter->heap.current = frame;
     bool success;
     if (function->kind == AST_LAMBDA) {
         success = evaluate(interpreter, function->as.function.body, result);
@@ -160,7 +146,8 @@ static bool invoke(Interpreter *interpreter, Closure closure, const Value *argum
         Flow flow = execute(interpreter, function->as.function.body, result);
         success = flow == FLOW_NEXT || flow == FLOW_RETURN;
     }
-    interpreter->environment = caller;
+    interpreter->heap.current = caller;
+    heap_unpin(&interpreter->heap, &caller_root);
     return success;
 }
 
@@ -177,11 +164,18 @@ static bool evaluate_values(Interpreter *interpreter, const AstNode *node, Value
 static bool evaluate_list(Interpreter *interpreter, const AstNode *node, Value *result)
 {
     List *list = new_list(interpreter, node->as.list.count, node->token);
-    if (!list || !evaluate_values(interpreter, node->as.list.elements, list->items)) {
+    if (!list) {
         return false;
     }
-    *result = (Value){.type = TYPE_LIST, .as.list = list};
-    return true;
+
+    HeapRoot root = {.object = &list->header};
+    heap_pin(&interpreter->heap, &root);
+    bool success = evaluate_values(interpreter, node->as.list.elements, list->items);
+    heap_unpin(&interpreter->heap, &root);
+    if (success) {
+        *result = (Value){.type = TYPE_LIST, .as.list = list};
+    }
+    return success;
 }
 
 static bool apply_map(Interpreter *interpreter, Token token, const Value *arguments, Value *result)
@@ -191,14 +185,22 @@ static bool apply_map(Interpreter *interpreter, Token token, const Value *argume
     if (!output) {
         return false;
     }
+
+    HeapRoot root = {.object = &output->header};
+    heap_pin(&interpreter->heap, &root);
     Closure callback = arguments[0].as.closure;
+    bool success = true;
     for (size_t index = 0; index < input->count; ++index) {
         if (!invoke(interpreter, callback, &input->items[index], &output->items[index])) {
-            return false;
+            success = false;
+            break;
         }
     }
-    *result = (Value){.type = TYPE_LIST, .as.list = output};
-    return true;
+    heap_unpin(&interpreter->heap, &root);
+    if (success) {
+        *result = (Value){.type = TYPE_LIST, .as.list = output};
+    }
+    return success;
 }
 
 static bool apply_print(Interpreter *interpreter, const AstNode *node,
@@ -211,51 +213,67 @@ static bool apply_print(Interpreter *interpreter, const AstNode *node,
     return true;
 }
 
-static bool read_arguments(Interpreter *interpreter, const AstNode *first, size_t count,
-                           Token token, Value **result)
+typedef struct {
+    Value *values;
+    HeapRoot root;
+} Arguments;
+
+static void release_arguments(Interpreter *interpreter, Arguments *arguments)
 {
-    Value *arguments = count && count <= SIZE_MAX / sizeof(*arguments)
-        ? malloc(count * sizeof(*arguments)) : NULL;
-    if (count && !arguments) {
+    heap_unpin(&interpreter->heap, &arguments->root);
+    free(arguments->values);
+}
+
+static bool read_arguments(Interpreter *interpreter, const AstNode *first, size_t count,
+                           Token token, Arguments *arguments)
+{
+    arguments->values = count && count <= SIZE_MAX / sizeof(*arguments->values)
+        ? calloc(count, sizeof(*arguments->values)) : NULL;
+    if (count && !arguments->values) {
         return execution_error(interpreter, token, "Internal Error",
                                "not enough memory to evaluate arguments");
     }
-    if (!evaluate_values(interpreter, first, arguments)) {
-        free(arguments);
+
+    arguments->root = (HeapRoot){.values = arguments->values, .count = count};
+    heap_pin(&interpreter->heap, &arguments->root);
+    if (!evaluate_values(interpreter, first, arguments->values)) {
+        release_arguments(interpreter, arguments);
         return false;
     }
-
-    *result = arguments;
     return true;
 }
 
 static bool evaluate_call(Interpreter *interpreter, const AstNode *node, Value *result)
 {
-    Value callee;
+    Value callee = {0};
     Builtin builtin = node->as.call.builtin;
     if (builtin == BUILTIN_NONE && !evaluate(interpreter, node->as.call.callee, &callee)) {
         return false;
     }
 
-    Value *arguments;
+    HeapRoot callee_root = {.values = &callee, .count = 1};
+    heap_pin(&interpreter->heap, &callee_root);
+    Arguments arguments;
     if (!read_arguments(interpreter, node->as.call.arguments, node->as.call.count,
                         node->token, &arguments)) {
+        heap_unpin(&interpreter->heap, &callee_root);
         return false;
     }
 
     bool success = false;
     switch (builtin) {
     case BUILTIN_NONE:
-        success = invoke(interpreter, callee.as.closure, arguments, result);
+        success = invoke(interpreter, callee.as.closure, arguments.values, result);
         break;
     case BUILTIN_MAP:
-        success = apply_map(interpreter, node->token, arguments, result);
+        success = apply_map(interpreter, node->token, arguments.values, result);
         break;
     case BUILTIN_PRINT:
-        success = apply_print(interpreter, node, arguments, result);
+        success = apply_print(interpreter, node, arguments.values, result);
         break;
     }
-    free(arguments);
+    release_arguments(interpreter, &arguments);
+    heap_unpin(&interpreter->heap, &callee_root);
     return success;
 }
 
@@ -297,7 +315,7 @@ static const AstNode *find_method(const AstNode *class_decl, Token name)
 static Closure bind_method(const Interpreter *interpreter, Object *receiver,
                            const AstNode *method)
 {
-    return (Closure){.function = method, .environment = interpreter->root, .receiver = receiver};
+    return (Closure){.function = method, .environment = interpreter->heap.root, .receiver = receiver};
 }
 
 static bool evaluate_member(Interpreter *interpreter, const AstNode *member, Value *result)
@@ -323,27 +341,11 @@ static bool evaluate_member(Interpreter *interpreter, const AstNode *member, Val
     return true;
 }
 
-static Object *new_object(Interpreter *interpreter, const AstNode *class_decl, Token token)
-{
-    Object *object = NULL;
-    size_t count = class_decl->as.class_decl.field_count;
-    if (count <= (SIZE_MAX - sizeof(*object)) / sizeof(object->fields[0])) {
-        object = arena_alloc(&interpreter->heap, sizeof(*object) + count * sizeof(object->fields[0]));
-    }
-    if (!object) {
-        execution_error(interpreter, token, "Internal Error", "not enough memory for an object");
-        return NULL;
-    }
-    object->class_decl = class_decl;
-    for (size_t index = 0; index < count; ++index) {
-        object->fields[index] = (Value){.type = TYPE_INVALID};
-    }
-    return object;
-}
-
 static bool initialize_own_fields(Interpreter *interpreter, Object *object, const AstNode *class_decl)
 {
-    Environment *caller = interpreter->environment;
+    Environment *caller = interpreter->heap.current;
+    HeapRoot caller_root = {.object = heap_environment_header(caller)};
+    heap_pin(&interpreter->heap, &caller_root);
     Environment *frame = NULL;
     bool success = true;
     for (const AstNode *field = class_decl->as.class_decl.members; field; field = field->next) {
@@ -351,12 +353,13 @@ static bool initialize_own_fields(Interpreter *interpreter, Object *object, cons
             continue;
         }
         if (!frame) {
-            frame = new_environment(interpreter, interpreter->root, class_decl, 1, class_decl->token);
+            frame = new_environment(interpreter, interpreter->heap.root, class_decl, 1, class_decl->token);
             if (!frame) {
-                return false;
+                success = false;
+                break;
             }
             frame->cells[0] = (Value){.type = TYPE_OBJECT, .as.object = object};
-            interpreter->environment = frame;
+            interpreter->heap.current = frame;
         }
         Value value;
         if (!evaluate(interpreter, field->as.let.initializer, &value)) {
@@ -365,7 +368,8 @@ static bool initialize_own_fields(Interpreter *interpreter, Object *object, cons
         }
         object->fields[field->binding_slot] = value;
     }
-    interpreter->environment = caller;
+    interpreter->heap.current = caller;
+    heap_unpin(&interpreter->heap, &caller_root);
     return success;
 }
 
@@ -383,26 +387,57 @@ static bool initialize_fields(Interpreter *interpreter, Object *object, const As
 
 static bool evaluate_new(Interpreter *interpreter, const AstNode *node, Value *result)
 {
-    Value *arguments;
+    Arguments arguments;
     if (!read_arguments(interpreter, node->as.construct.arguments, node->as.construct.count,
                         node->token, &arguments)) {
         return false;
     }
 
     const AstNode *class_decl = node->as.construct.target;
-    Object *object = new_object(interpreter, class_decl, node->token);
-    bool success = object && initialize_fields(interpreter, object, class_decl);
+    Object *object = heap_new_object(&interpreter->heap, class_decl, class_decl->as.class_decl.field_count);
+    if (!object) {
+        release_arguments(interpreter, &arguments);
+        return execution_error(interpreter, node->token, "Internal Error", "not enough memory for an object");
+    }
+
+    HeapRoot root = {.object = &object->header};
+    heap_pin(&interpreter->heap, &root);
+    bool success = initialize_fields(interpreter, object, class_decl);
     const AstNode *constructor = class_decl->as.class_decl.constructor;
     if (success && constructor) {
         Value ignored;
-        success = invoke(interpreter, bind_method(interpreter, object, constructor), arguments, &ignored);
+        success = invoke(interpreter, bind_method(interpreter, object, constructor),
+                         arguments.values, &ignored);
     }
-    free(arguments);
-
+    heap_unpin(&interpreter->heap, &root);
+    release_arguments(interpreter, &arguments);
     if (success) {
         *result = (Value){.type = TYPE_OBJECT, .as.object = object};
     }
     return success;
+}
+
+static bool evaluate_match(Interpreter *interpreter, const AstNode *node, Value *result)
+{
+    Value subject;
+    if (!evaluate(interpreter, node->as.match_expression.subject, &subject)) {
+        return false;
+    }
+    for (const AstNode *arm = node->as.match_expression.arms; arm; arm = arm->next) {
+        if (arm->token.kind == TOKEN_IDENTIFIER) {
+            return evaluate(interpreter, arm->as.match_arm.body, result);
+        }
+
+        Value pattern;
+        const char *error = value_literal(arm->token, arm->as.match_arm.negative, &pattern);
+        if (error) {
+            return execution_error(interpreter, arm->token, "Internal Error", error);
+        }
+        if (value_equal(subject, pattern)) {
+            return evaluate(interpreter, arm->as.match_arm.body, result);
+        }
+    }
+    return execution_error(interpreter, node->token, "Internal Error", "no arm in exhaustive match");
 }
 
 static bool evaluate_expression(Interpreter *interpreter, const AstNode *node, Value *result)
@@ -416,7 +451,7 @@ static bool evaluate_expression(Interpreter *interpreter, const AstNode *node, V
         return evaluate_member(interpreter, node, result);
     case AST_THIS:
     case AST_IDENTIFIER:
-        *result = *variable(interpreter, node);
+        *result = *cell(location(interpreter, node));
         return true;
     case AST_UNARY:
         return evaluate_unary(interpreter, node, result);
@@ -426,13 +461,15 @@ static bool evaluate_expression(Interpreter *interpreter, const AstNode *node, V
         return evaluate_if_expression(interpreter, node, result);
     case AST_CALL:
         return evaluate_call(interpreter, node, result);
+    case AST_MATCH:
+        return evaluate_match(interpreter, node, result);
     case AST_LIST:
         return evaluate_list(interpreter, node, result);
     case AST_LAMBDA:
         *result = capture(interpreter, node);
         return true;
     case AST_REFERENCE:
-        *result = (Value){.type = TYPE_REFERENCE, .as.reference = variable(interpreter, node)};
+        *result = (Value){.type = TYPE_REFERENCE, .as.reference = location(interpreter, node)};
         return true;
     default:
         return execution_error(interpreter, node->token, "Internal Error", "expected expression");
@@ -459,16 +496,20 @@ static Flow failed_expression(const Interpreter *interpreter)
 
 static Flow store_variable(Interpreter *interpreter, const AstNode *node, const AstNode *value)
 {
-    Value *destination = variable(interpreter, node);
+    Reference destination = location(interpreter, node);
     if (node->kind == AST_REF_WRITE) {
-        destination = destination->as.reference;
+        destination = cell(destination)->as.reference;
     }
 
+    HeapRoot root = {.object = heap_environment_header(destination.environment)};
+    heap_pin(&interpreter->heap, &root);
     Value evaluated;
-    if (!evaluate(interpreter, value, &evaluated)) {
+    bool success = evaluate(interpreter, value, &evaluated);
+    heap_unpin(&interpreter->heap, &root);
+    if (!success) {
         return failed_expression(interpreter);
     }
-    *destination = evaluated;
+    *cell(destination) = evaluated;
     return FLOW_NEXT;
 }
 
@@ -476,9 +517,16 @@ static Flow store_field(Interpreter *interpreter, const AstNode *node)
 {
     const AstNode *field = node->as.assign.member;
     Object *receiver;
+    if (!read_receiver(interpreter, field, &receiver)) {
+        return failed_expression(interpreter);
+    }
+
+    HeapRoot root = {.object = &receiver->header};
+    heap_pin(&interpreter->heap, &root);
     Value value;
-    if (!read_receiver(interpreter, field, &receiver) ||
-        !evaluate(interpreter, node->as.assign.value, &value)) {
+    bool success = evaluate(interpreter, node->as.assign.value, &value);
+    heap_unpin(&interpreter->heap, &root);
+    if (!success) {
         return failed_expression(interpreter);
     }
     receiver->fields[field->binding_slot] = value;
@@ -487,17 +535,17 @@ static Flow store_field(Interpreter *interpreter, const AstNode *node)
 
 static Flow execute_block(Interpreter *interpreter, const AstNode *node, Value *returned)
 {
-    Environment *parent = interpreter->environment;
+    Environment *parent = interpreter->heap.current;
     if (node->scope_slots) {
         Environment *frame = new_environment(interpreter, parent, node, node->scope_slots, node->token);
         if (!frame) {
             return FLOW_ERROR;
         }
-        interpreter->environment = frame;
+        interpreter->heap.current = frame;
     }
 
     Flow flow = execute_statements(interpreter, node->as.block.statements, returned);
-    interpreter->environment = parent;
+    interpreter->heap.current = parent;
     return flow;
 }
 
@@ -521,16 +569,16 @@ static Flow execute_try(Interpreter *interpreter, const AstNode *node, Value *re
 
     Token exception = interpreter->exception;
     interpreter->exception = (Token){0};
-    Environment *parent = interpreter->environment;
+    Environment *parent = interpreter->heap.current;
     Environment *handler = new_environment(interpreter, parent, node, node->scope_slots, node->token);
     if (!handler) {
         return FLOW_ERROR;
     }
 
     handler->cells[node->binding_slot] = (Value){.type = TYPE_STRING, .as.string = exception};
-    interpreter->environment = handler;
+    interpreter->heap.current = handler;
     flow = execute(interpreter, node->as.try_statement.handler, returned);
-    interpreter->environment = parent;
+    interpreter->heap.current = parent;
     return flow;
 }
 
@@ -541,7 +589,7 @@ static Flow execute_statement(Interpreter *interpreter, const AstNode *node, Val
     case AST_CLASS:
         return FLOW_NEXT;
     case AST_FUNCTION:
-        *variable(interpreter, node) = capture(interpreter, node);
+        *cell(location(interpreter, node)) = capture(interpreter, node);
         return FLOW_NEXT;
     case AST_TRY:
         return execute_try(interpreter, node, returned);
@@ -610,16 +658,19 @@ static Flow execute_statements(Interpreter *interpreter, const AstNode *node, Va
 }
 
 bool interpret(const Ast *ast, size_t slot_count, FILE *output, Diagnostic *diagnostic,
-               Token *uncaught_exception)
+               Token *uncaught_exception, GcStats *gc_stats)
 {
     *uncaught_exception = (Token){0};
+    if (gc_stats) {
+        *gc_stats = (GcStats){0};
+    }
     Interpreter interpreter = {.output = output, .diagnostic = diagnostic};
     if (slot_count) {
-        interpreter.environment = new_environment(&interpreter, NULL, NULL, slot_count,
+        interpreter.heap.current = new_environment(&interpreter, NULL, NULL, slot_count,
                                                   ast->statements->token);
-        interpreter.root = interpreter.environment;
-        if (!interpreter.environment) {
-            arena_destroy(&interpreter.heap);
+        interpreter.heap.root = interpreter.heap.current;
+        if (!interpreter.heap.current) {
+            heap_destroy(&interpreter.heap);
             return false;
         }
     }
@@ -631,6 +682,9 @@ bool interpret(const Ast *ast, size_t slot_count, FILE *output, Diagnostic *diag
         *diagnostic = (Diagnostic){exception.position, "Runtime Error", "uncaught exception"};
         *uncaught_exception = exception;
     }
-    arena_destroy(&interpreter.heap);
+    if (gc_stats) {
+        *gc_stats = interpreter.heap.stats;
+    }
+    heap_destroy(&interpreter.heap);
     return flow == FLOW_NEXT;
 }

@@ -2,6 +2,7 @@
 
 #include "arena.h"
 #include "type.h"
+#include "value.h"
 
 typedef struct CheckedType CheckedType;
 typedef struct ParameterType ParameterType;
@@ -593,6 +594,82 @@ static const CheckedType *check_member(Checker *checker, const Scope *scope, Ast
     return member->type.field;
 }
 
+static bool check_pattern(Checker *checker, const AstNode *arm, const CheckedType *subject,
+                          Value *seen, size_t *count)
+{
+    if (arm->token.kind == TOKEN_IDENTIFIER) {
+        if (arm->next) {
+            type_error(checker, arm->token, "wildcard pattern must be last");
+            return false;
+        }
+        return true;
+    }
+
+    Value literal;
+    const char *error = value_literal(arm->token, arm->as.match_arm.negative, &literal);
+    if (error) {
+        type_error(checker, arm->token, error);
+        return false;
+    }
+    if (literal.type != subject->kind) {
+        type_error(checker, arm->token, "pattern type does not match the subject");
+        return false;
+    }
+
+    for (size_t index = 0; index < *count; ++index) {
+        if (value_equal(seen[index], literal)) {
+            type_error(checker, arm->token, "duplicate match pattern");
+            return false;
+        }
+    }
+    seen[(*count)++] = literal;
+    return true;
+}
+
+static const CheckedType *check_match(Checker *checker, const Scope *scope, const AstNode *node)
+{
+    const CheckedType *subject = check_expression(checker, scope, node->as.match_expression.subject);
+    if (!subject) {
+        return NULL;
+    }
+    if (subject != &int_type && subject != &bool_type && subject != &string_type) {
+        return type_error(checker, node->token, "match subject must be int, bool, or string");
+    }
+
+    size_t arm_count = node->as.match_expression.count;
+    Value *seen = arm_count <= SIZE_MAX / sizeof(*seen)
+        ? arena_alloc(&checker->arena, arm_count * sizeof(*seen)) : NULL;
+    if (!seen) {
+        memory_error(checker, node->token);
+        return NULL;
+    }
+
+    size_t literal_count = 0;
+    bool wildcard = false;
+    const CheckedType *result = NULL;
+    for (const AstNode *arm = node->as.match_expression.arms; arm; arm = arm->next) {
+        if (!check_pattern(checker, arm, subject, seen, &literal_count)) {
+            return NULL;
+        }
+        wildcard = arm->token.kind == TOKEN_IDENTIFIER;
+        AstNode *body = arm->as.match_arm.body;
+        const CheckedType *type = check_expression(checker, scope, body);
+        if (!type) {
+            return NULL;
+        }
+        if (!result || assignable(type, result)) {
+            result = type;
+        } else if (!assignable(result, type)) {
+            return type_error(checker, body->token, "match arms must have compatible result types");
+        }
+    }
+
+    if (!wildcard && !(subject == &bool_type && literal_count == 2)) {
+        return type_error(checker, node->token, "non-exhaustive match requires a wildcard arm");
+    }
+    return result;
+}
+
 static const CheckedType *check_expression(Checker *checker, const Scope *scope, AstNode *node)
 {
     switch (node->kind) {
@@ -638,6 +715,8 @@ static const CheckedType *check_expression(Checker *checker, const Scope *scope,
         return check_list(checker, scope, node);
     case AST_LAMBDA:
         return check_lambda(checker, scope, node);
+    case AST_MATCH:
+        return check_match(checker, scope, node);
     case AST_REFERENCE: {
         const Binding *binding = check_location(checker, scope, node->token, "reference to undefined identifier");
         if (!binding) {
@@ -678,6 +757,16 @@ static bool can_throw(const AstNode *node)
         for (const AstNode *statement = node->as.block.statements;
              statement; statement = statement->next) {
             if (can_throw(statement)) {
+                return true;
+            }
+        }
+        return false;
+    case AST_MATCH:
+        if (can_throw(node->as.match_expression.subject)) {
+            return true;
+        }
+        for (const AstNode *arm = node->as.match_expression.arms; arm; arm = arm->next) {
+            if (can_throw(arm->as.match_arm.body)) {
                 return true;
             }
         }

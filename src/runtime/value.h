@@ -18,31 +18,27 @@ typedef struct {
     Object *receiver;
 } Closure;
 
+typedef struct {
+    Environment *environment;
+    size_t slot;
+} Reference;
+
 struct Value {
     Type type;
     union {
         int64_t integer;
         bool boolean;
         Token string;
-        const List *list;
+        List *list;
         Closure closure;
-        Value *reference;
+        Reference reference;
         Object *object;
     } as;
 };
 
-struct Object {
-    const struct AstNode *class_decl;
-    Value fields[];
-};
-
-struct List {
-    size_t count;
-    Value items[];
-};
-
 const char *value_literal(Token token, bool negative, Value *result);
 const char *value_negate(Value operand, Value *result);
+bool value_equal(Value left, Value right);
 const char *value_binary(TokenKind operator, Value left, Value right, Value *result);
 bool value_print_line(FILE *output, const Value *values, size_t count);
 

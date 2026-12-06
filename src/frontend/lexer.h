@@ -20,6 +20,7 @@ typedef enum {
     TOKEN_NEW,
     TOKEN_THIS,
     TOKEN_LAMBDA,
+    TOKEN_MATCH,
     TOKEN_REF,
     TOKEN_RETURN,
     TOKEN_TRY,

@@ -160,6 +160,100 @@ static AstNode *parse_reference(Parser *parser)
 }
 
 
+static AstNode *parse_match_arm(Parser *parser)
+{
+    bool negative = parser->current.kind == TOKEN_MINUS;
+    if (negative) {
+        advance(parser);
+    }
+
+    Token pattern = parser->current;
+    bool wildcard = pattern.kind == TOKEN_IDENTIFIER &&
+                    pattern.length == 1 && pattern.text[0] == '_';
+    bool literal = pattern.kind == TOKEN_INTEGER || pattern.kind == TOKEN_STRING ||
+                   pattern.kind == TOKEN_TRUE || pattern.kind == TOKEN_FALSE;
+    if (negative && pattern.kind != TOKEN_INTEGER) {
+        report(parser, PARSE_SYNTAX_ERROR, pattern, "expected integer after '-' in pattern");
+        return NULL;
+    }
+    if (!literal && !wildcard) {
+        report(parser, PARSE_SYNTAX_ERROR, pattern, "expected literal pattern or '_'");
+        return NULL;
+    }
+    advance(parser);
+    if (!expect(parser, TOKEN_ARROW, "expected '->' after pattern")) {
+        return NULL;
+    }
+
+    skip_newlines(parser);
+    AstNode *body = parse_expression(parser, PRECEDENCE_LOWEST, false);
+    if (!body) {
+        return NULL;
+    }
+
+    AstNode *arm = new_node(parser, AST_MATCH_ARM, pattern, 0);
+    if (arm) {
+        arm->as.match_arm.body = body;
+        arm->as.match_arm.negative = negative;
+    }
+    return arm;
+}
+
+static AstNode *parse_match(Parser *parser, Token keyword)
+{
+    AstNode *subject = parse_expression(parser, PRECEDENCE_LOWEST, false);
+    if (!subject) {
+        return NULL;
+    }
+    skip_newlines(parser);
+    if (!expect(parser, TOKEN_LEFT_BRACE, "expected '{' after match subject")) {
+        return NULL;
+    }
+
+    AstNode *arms = NULL;
+    AstNode **tail = &arms;
+    size_t count = 0;
+    unsigned height = subject->height;
+    skip_newlines(parser);
+    while (parser->current.kind != TOKEN_RIGHT_BRACE) {
+        AstNode *arm = parse_match_arm(parser);
+        if (!arm) {
+            return NULL;
+        }
+        *tail = arm;
+        tail = &arm->next;
+        ++count;
+        height = max_height(height, arm->as.match_arm.body->height);
+
+        if (parser->current.kind == TOKEN_RIGHT_BRACE) {
+            break;
+        }
+        if (parser->current.kind == TOKEN_COMMA || parser->current.kind == TOKEN_SEMICOLON) {
+            advance(parser);
+        } else if (parser->current.kind != TOKEN_NEWLINE) {
+            report(parser, PARSE_SYNTAX_ERROR, parser->current, "expected separator or '}' after match arm");
+            return NULL;
+        }
+        skip_newlines(parser);
+    }
+
+    if (!arms) {
+        report(parser, PARSE_SYNTAX_ERROR, parser->current, "expected at least one match arm");
+        return NULL;
+    }
+    if (!expect(parser, TOKEN_RIGHT_BRACE, "expected '}' after match arms")) {
+        return NULL;
+    }
+
+    AstNode *match = new_node(parser, AST_MATCH, keyword, height);
+    if (match) {
+        match->as.match_expression.subject = subject;
+        match->as.match_expression.arms = arms;
+        match->as.match_expression.count = count;
+    }
+    return match;
+}
+
 static AstNode *parse_prefix(Parser *parser, bool multiline)
 {
     Token token = parser->current;
@@ -179,6 +273,9 @@ static AstNode *parse_prefix(Parser *parser, bool multiline)
     case TOKEN_NEW:
         advance(parser);
         return parse_new(parser);
+    case TOKEN_MATCH:
+        advance(parser);
+        return parse_match(parser, token);
     case TOKEN_LAMBDA:
         advance(parser);
         return parse_lambda(parser, token, multiline);

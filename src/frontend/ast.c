@@ -114,6 +114,20 @@ static void write_node(FILE *output, const AstNode *node)
         fputc(' ', output);
         write_node(output, node->as.function.body);
         break;
+    case AST_MATCH:
+        fputs("(match ", output);
+        write_node(output, node->as.match_expression.subject);
+        write_arguments(output, node->as.match_expression.arms);
+        break;
+    case AST_MATCH_ARM:
+        fputs("(arm ", output);
+        if (node->as.match_arm.negative) {
+            fputc('-', output);
+        }
+        write_token(output, node->token);
+        fputc(' ', output);
+        write_node(output, node->as.match_arm.body);
+        break;
     case AST_LAMBDA:
         fputs("(lambda ", output);
         write_parameters(output, node->as.function.parameters);
