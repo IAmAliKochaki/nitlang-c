@@ -110,6 +110,7 @@ static int precedence(TokenKind kind)
     case TOKEN_SLASH:
         return PRECEDENCE_PRODUCT;
     case TOKEN_LEFT_PAREN:
+    case TOKEN_DOT:
         return PRECEDENCE_CALL;
     default:
         return 0;
@@ -119,6 +120,7 @@ static int precedence(TokenKind kind)
 static AstNode *parse_expression(Parser *parser, int minimum, bool multiline);
 static bool parse_parameters(Parser *parser, AstNode **tail);
 static AstNode *parse_list(Parser *parser, Token open);
+static AstNode *parse_new(Parser *parser);
 
 static AstNode *parse_lambda(Parser *parser, Token keyword, bool multiline)
 {
@@ -171,6 +173,12 @@ static AstNode *parse_prefix(Parser *parser, bool multiline)
     case TOKEN_IDENTIFIER:
         advance(parser);
         return new_node(parser, AST_IDENTIFIER, token, 0);
+    case TOKEN_THIS:
+        advance(parser);
+        return new_node(parser, AST_THIS, token, 0);
+    case TOKEN_NEW:
+        advance(parser);
+        return parse_new(parser);
     case TOKEN_LAMBDA:
         advance(parser);
         return parse_lambda(parser, token, multiline);
@@ -266,6 +274,44 @@ static AstNode *parse_call(Parser *parser, Token open, AstNode *callee)
     return call;
 }
 
+static AstNode *parse_new(Parser *parser)
+{
+    Token name = parser->current;
+    if (!expect(parser, TOKEN_IDENTIFIER, "expected class name after 'new'") ||
+        !expect(parser, TOKEN_LEFT_PAREN, "expected '(' after class name")) {
+        return NULL;
+    }
+
+    AstNode *arguments = NULL;
+    unsigned height = 0;
+    size_t count = 0;
+    if (!parse_items(parser, TOKEN_RIGHT_PAREN, &arguments, &height, &count) ||
+        !expect(parser, TOKEN_RIGHT_PAREN, "expected ')' after constructor arguments")) {
+        return NULL;
+    }
+
+    AstNode *construction = new_node(parser, AST_NEW, name, height);
+    if (construction) {
+        construction->as.construct.arguments = arguments;
+        construction->as.construct.count = count;
+    }
+    return construction;
+}
+
+static AstNode *parse_member(Parser *parser, AstNode *receiver)
+{
+    Token name = parser->current;
+    if (!expect(parser, TOKEN_IDENTIFIER, "expected member name after '.'")) {
+        return NULL;
+    }
+
+    AstNode *member = new_node(parser, AST_MEMBER, name, receiver->height);
+    if (member) {
+        member->as.member.receiver = receiver;
+    }
+    return member;
+}
+
 static AstNode *parse_expression_body(Parser *parser, int minimum, bool multiline)
 {
     if (multiline) {
@@ -284,6 +330,10 @@ static AstNode *parse_expression_body(Parser *parser, int minimum, bool multilin
         Token operator = advance(parser);
         if (operator.kind == TOKEN_LEFT_PAREN) {
             left = parse_call(parser, operator, left);
+            continue;
+        }
+        if (operator.kind == TOKEN_DOT) {
+            left = parse_member(parser, left);
             continue;
         }
 
@@ -329,6 +379,7 @@ static AstNode *parse_annotation_body(Parser *parser)
     case TOKEN_INT_TYPE:
     case TOKEN_BOOL_TYPE:
     case TOKEN_STRING_TYPE:
+    case TOKEN_IDENTIFIER:
         advance(parser);
         break;
     case TOKEN_LEFT_BRACKET:
@@ -686,6 +737,104 @@ static AstNode *parse_function(Parser *parser)
     return function;
 }
 
+static AstNode *parse_field(Parser *parser)
+{
+    advance(parser);
+    Token name = parser->current;
+    if (!expect(parser, TOKEN_IDENTIFIER, "expected field name after 'let'") ||
+        !expect(parser, TOKEN_COLON, "expected ':' after field name")) {
+        return NULL;
+    }
+
+    AstNode *annotation = parse_annotation(parser);
+    if (!annotation) {
+        return NULL;
+    }
+
+    AstNode *initializer = NULL;
+    if (parser->current.kind == TOKEN_ASSIGN) {
+        advance(parser);
+        skip_newlines(parser);
+        initializer = parse_expression(parser, PRECEDENCE_LOWEST, false);
+        if (!initializer) {
+            return NULL;
+        }
+    }
+
+    AstNode *field = new_node(parser, AST_FIELD, name, 0);
+    if (field) {
+        field->as.let.annotation = annotation;
+        field->as.let.initializer = initializer;
+    }
+    return field;
+}
+
+static AstNode *parse_class(Parser *parser)
+{
+    advance(parser);
+    Token name = parser->current;
+    if (!expect(parser, TOKEN_IDENTIFIER, "expected class name")) {
+        return NULL;
+    }
+
+    Token parent = {0};
+    if (parser->current.kind == TOKEN_EXTENDS) {
+        advance(parser);
+        parent = parser->current;
+        if (!expect(parser, TOKEN_IDENTIFIER, "expected superclass name after 'extends'")) {
+            return NULL;
+        }
+    }
+
+    skip_newlines(parser);
+    if (!expect(parser, TOKEN_LEFT_BRACE, "expected '{' to start class")) {
+        return NULL;
+    }
+
+    AstNode *members = NULL;
+    AstNode **tail = &members;
+    while (parser->result.status == PARSE_OK && parser->current.kind != TOKEN_RIGHT_BRACE) {
+        if (at_separator(parser)) {
+            advance(parser);
+            continue;
+        }
+        if (parser->current.kind == TOKEN_EOF) {
+            break;
+        }
+
+        AstNode *member;
+        if (parser->current.kind == TOKEN_LET) {
+            member = parse_field(parser);
+        } else if (parser->current.kind == TOKEN_FUNC) {
+            member = parse_function(parser);
+        } else {
+            report(parser, PARSE_SYNTAX_ERROR, parser->current, "expected field or method declaration");
+            return NULL;
+        }
+
+        if (!member) {
+            return NULL;
+        }
+        *tail = member;
+        tail = &member->next;
+        if (!at_separator(parser) && parser->current.kind != TOKEN_RIGHT_BRACE &&
+            parser->current.kind != TOKEN_EOF) {
+            report(parser, PARSE_SYNTAX_ERROR, parser->current, "expected end of member declaration");
+            return NULL;
+        }
+    }
+    if (!expect(parser, TOKEN_RIGHT_BRACE, "expected '}' to end class")) {
+        return NULL;
+    }
+
+    AstNode *class_decl = new_node(parser, AST_CLASS, name, 0);
+    if (class_decl) {
+        class_decl->as.class_decl.parent_name = parent;
+        class_decl->as.class_decl.members = members;
+    }
+    return class_decl;
+}
+
 static AstNode *parse_return(Parser *parser)
 {
     Token keyword = advance(parser);
@@ -713,6 +862,8 @@ static AstNode *parse_statement(Parser *parser)
         return parse_let(parser);
     case TOKEN_FUNC:
         return parse_function(parser);
+    case TOKEN_CLASS:
+        return parse_class(parser);
     case TOKEN_RETURN:
         return parse_return(parser);
     case TOKEN_IF:
@@ -734,7 +885,27 @@ static AstNode *parse_statement(Parser *parser)
     default:
         break;
     }
-    return parse_expression(parser, PRECEDENCE_LOWEST, false);
+    AstNode *expression = parse_expression(parser, PRECEDENCE_LOWEST, false);
+    if (!expression || parser->current.kind != TOKEN_ASSIGN) {
+        return expression;
+    }
+    if (expression->kind != AST_MEMBER) {
+        report(parser, PARSE_SYNTAX_ERROR, parser->current, "expected field as assignment target");
+        return NULL;
+    }
+
+    advance(parser);
+    skip_newlines(parser);
+    AstNode *value = parse_expression(parser, PRECEDENCE_LOWEST, false);
+    if (!value) {
+        return NULL;
+    }
+    AstNode *assignment = new_node(parser, AST_FIELD_ASSIGN, expression->token, 0);
+    if (assignment) {
+        assignment->as.assign.value = value;
+        assignment->as.assign.member = expression;
+    }
+    return assignment;
 }
 
 static void parse_statements(Parser *parser, TokenKind end, AstNode **tail)

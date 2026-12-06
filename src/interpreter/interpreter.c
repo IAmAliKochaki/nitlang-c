@@ -14,6 +14,7 @@ struct Environment {
 typedef struct {
     Arena heap;
     Environment *environment;
+    Environment *root;
     FILE *output;
     Diagnostic *diagnostic;
     unsigned depth;
@@ -85,7 +86,9 @@ static List *new_list(Interpreter *interpreter, size_t count, Token token)
 
 static Value capture(const Interpreter *interpreter, const AstNode *node)
 {
-    return (Value){.type = TYPE_FUNCTION, .as.closure = {node, interpreter->environment}};
+    return (Value){.type = TYPE_FUNCTION, .as.closure = {
+        .function = node, .environment = interpreter->environment
+    }};
 }
 
 static bool evaluate(Interpreter *interpreter, const AstNode *node, Value *result);
@@ -184,6 +187,10 @@ static bool invoke(Interpreter *interpreter, Closure closure, const Value *argum
         }
     }
 
+    if (closure.receiver) {
+        frame->cells[0] = (Value){.type = TYPE_OBJECT, .as.object = closure.receiver};
+    }
+
     size_t index = 0;
     for (const AstNode *parameter = function->as.function.parameters;
          parameter; parameter = parameter->next) {
@@ -258,6 +265,24 @@ static bool apply_print(Interpreter *interpreter, const AstNode *node,
     return true;
 }
 
+static bool read_arguments(Interpreter *interpreter, const AstNode *first, size_t count,
+                           Token token, Value **result)
+{
+    Value *arguments = count && count <= SIZE_MAX / sizeof(*arguments)
+        ? malloc(count * sizeof(*arguments)) : NULL;
+    if (count && !arguments) {
+        return execution_error(interpreter, token, "Internal Error",
+                               "not enough memory to evaluate arguments");
+    }
+    if (!evaluate_values(interpreter, first, arguments)) {
+        free(arguments);
+        return false;
+    }
+
+    *result = arguments;
+    return true;
+}
+
 static bool evaluate_call(Interpreter *interpreter, const AstNode *node, Value *result)
 {
     Value callee;
@@ -266,27 +291,23 @@ static bool evaluate_call(Interpreter *interpreter, const AstNode *node, Value *
         return false;
     }
 
-    size_t count = node->as.call.count;
-    Value *arguments = count && count <= SIZE_MAX / sizeof(*arguments)
-        ? malloc(count * sizeof(*arguments)) : NULL;
-    if (count && !arguments) {
-        return execution_error(interpreter, node->token, "Internal Error",
-                               "not enough memory to evaluate arguments");
+    Value *arguments;
+    if (!read_arguments(interpreter, node->as.call.arguments, node->as.call.count,
+                        node->token, &arguments)) {
+        return false;
     }
 
-    bool success = evaluate_values(interpreter, node->as.call.arguments, arguments);
-    if (success) {
-        switch (builtin) {
-        case BUILTIN_NONE:
-            success = invoke(interpreter, callee.as.closure, arguments, result);
-            break;
-        case BUILTIN_MAP:
-            success = apply_map(interpreter, node->token, arguments, result);
-            break;
-        case BUILTIN_PRINT:
-            success = apply_print(interpreter, node, arguments, result);
-            break;
-        }
+    bool success = false;
+    switch (builtin) {
+    case BUILTIN_NONE:
+        success = invoke(interpreter, callee.as.closure, arguments, result);
+        break;
+    case BUILTIN_MAP:
+        success = apply_map(interpreter, node->token, arguments, result);
+        break;
+    case BUILTIN_PRINT:
+        success = apply_print(interpreter, node, arguments, result);
+        break;
     }
     free(arguments);
     return success;
@@ -304,11 +325,150 @@ static bool evaluate_if_expression(Interpreter *interpreter, const AstNode *node
     return evaluate(interpreter, branch, result);
 }
 
+static bool read_receiver(Interpreter *interpreter, const AstNode *member, Object **receiver)
+{
+    Value value;
+    if (!evaluate(interpreter, member->as.member.receiver, &value)) {
+        return false;
+    }
+    *receiver = value.as.object;
+    return true;
+}
+
+static const AstNode *find_method(const AstNode *class_decl, Token name)
+{
+    for (; class_decl; class_decl = class_decl->as.class_decl.parent) {
+        for (const AstNode *member = class_decl->as.class_decl.members;
+             member; member = member->next) {
+            if (member->kind == AST_FUNCTION && token_text_equal(member->token, name)) {
+                return member;
+            }
+        }
+    }
+    return NULL;
+}
+
+static Closure bind_method(const Interpreter *interpreter, Object *receiver,
+                           const AstNode *method)
+{
+    return (Closure){.function = method, .environment = interpreter->root, .receiver = receiver};
+}
+
+static bool evaluate_member(Interpreter *interpreter, const AstNode *member, Value *result)
+{
+    Object *receiver;
+    if (!read_receiver(interpreter, member, &receiver)) {
+        return false;
+    }
+    if (member->as.member.method) {
+        const AstNode *method = find_method(receiver->class_decl, member->token);
+        if (!method) {
+            return execution_error(interpreter, member->token, "Internal Error", "no method implementation");
+        }
+        *result = (Value){.type = TYPE_FUNCTION, .as.closure = bind_method(interpreter, receiver, method)};
+        return true;
+    }
+
+    Value field = receiver->fields[member->binding_slot];
+    if (field.type == TYPE_INVALID) {
+        return execution_error(interpreter, member->token, "Runtime Error", "field is not initialized");
+    }
+    *result = field;
+    return true;
+}
+
+static Object *new_object(Interpreter *interpreter, const AstNode *class_decl, Token token)
+{
+    Object *object = NULL;
+    size_t count = class_decl->as.class_decl.field_count;
+    if (count <= (SIZE_MAX - sizeof(*object)) / sizeof(object->fields[0])) {
+        object = arena_alloc(&interpreter->heap, sizeof(*object) + count * sizeof(object->fields[0]));
+    }
+    if (!object) {
+        execution_error(interpreter, token, "Internal Error", "not enough memory for an object");
+        return NULL;
+    }
+    object->class_decl = class_decl;
+    for (size_t index = 0; index < count; ++index) {
+        object->fields[index] = (Value){.type = TYPE_INVALID};
+    }
+    return object;
+}
+
+static bool initialize_own_fields(Interpreter *interpreter, Object *object, const AstNode *class_decl)
+{
+    Environment *caller = interpreter->environment;
+    Environment *frame = NULL;
+    bool success = true;
+    for (const AstNode *field = class_decl->as.class_decl.members; field; field = field->next) {
+        if (field->kind != AST_FIELD || !field->as.let.initializer) {
+            continue;
+        }
+        if (!frame) {
+            frame = new_environment(interpreter, interpreter->root, class_decl, 1, class_decl->token);
+            if (!frame) {
+                return false;
+            }
+            frame->cells[0] = (Value){.type = TYPE_OBJECT, .as.object = object};
+            interpreter->environment = frame;
+        }
+        Value value;
+        if (!evaluate(interpreter, field->as.let.initializer, &value)) {
+            success = false;
+            break;
+        }
+        object->fields[field->binding_slot] = value;
+    }
+    interpreter->environment = caller;
+    return success;
+}
+
+static bool initialize_fields(Interpreter *interpreter, Object *object, const AstNode *class_decl)
+{
+    if (!enter_node(interpreter, class_decl->token)) {
+        return false;
+    }
+    const AstNode *parent = class_decl->as.class_decl.parent;
+    bool success = (!parent || initialize_fields(interpreter, object, parent)) &&
+                   initialize_own_fields(interpreter, object, class_decl);
+    --interpreter->depth;
+    return success;
+}
+
+static bool evaluate_new(Interpreter *interpreter, const AstNode *node, Value *result)
+{
+    Value *arguments;
+    if (!read_arguments(interpreter, node->as.construct.arguments, node->as.construct.count,
+                        node->token, &arguments)) {
+        return false;
+    }
+
+    const AstNode *class_decl = node->as.construct.target;
+    Object *object = new_object(interpreter, class_decl, node->token);
+    bool success = object && initialize_fields(interpreter, object, class_decl);
+    const AstNode *constructor = class_decl->as.class_decl.constructor;
+    if (success && constructor) {
+        Value ignored;
+        success = invoke(interpreter, bind_method(interpreter, object, constructor), arguments, &ignored);
+    }
+    free(arguments);
+
+    if (success) {
+        *result = (Value){.type = TYPE_OBJECT, .as.object = object};
+    }
+    return success;
+}
+
 static bool evaluate_expression(Interpreter *interpreter, const AstNode *node, Value *result)
 {
     switch (node->kind) {
     case AST_LITERAL:
         return evaluate_literal(interpreter, node->token, result);
+    case AST_NEW:
+        return evaluate_new(interpreter, node, result);
+    case AST_MEMBER:
+        return evaluate_member(interpreter, node, result);
+    case AST_THIS:
     case AST_IDENTIFIER:
         *result = *variable(interpreter, node);
         return true;
@@ -360,6 +520,19 @@ static Flow store_variable(Interpreter *interpreter, const AstNode *node, const 
     return FLOW_NEXT;
 }
 
+static Flow store_field(Interpreter *interpreter, const AstNode *node)
+{
+    const AstNode *field = node->as.assign.member;
+    Object *receiver;
+    Value value;
+    if (!read_receiver(interpreter, field, &receiver) ||
+        !evaluate(interpreter, node->as.assign.value, &value)) {
+        return FLOW_ERROR;
+    }
+    receiver->fields[field->binding_slot] = value;
+    return FLOW_NEXT;
+}
+
 static Flow execute_block(Interpreter *interpreter, const AstNode *node, Value *returned)
 {
     Environment *parent = interpreter->environment;
@@ -380,6 +553,8 @@ static Flow execute_statement(Interpreter *interpreter, const AstNode *node, Val
 {
     Value value;
     switch (node->kind) {
+    case AST_CLASS:
+        return FLOW_NEXT;
     case AST_FUNCTION:
         *variable(interpreter, node) = capture(interpreter, node);
         return FLOW_NEXT;
@@ -394,6 +569,8 @@ static Flow execute_statement(Interpreter *interpreter, const AstNode *node, Val
     case AST_ASSIGN:
     case AST_REF_WRITE:
         return store_variable(interpreter, node, node->as.assign.value);
+    case AST_FIELD_ASSIGN:
+        return store_field(interpreter, node);
     case AST_BLOCK:
         return execute_block(interpreter, node, returned);
     case AST_IF: {
@@ -449,6 +626,7 @@ bool interpret(const Ast *ast, size_t slot_count, FILE *output, Diagnostic *diag
     if (slot_count) {
         interpreter.environment = new_environment(&interpreter, NULL, NULL, slot_count,
                                                   ast->statements->token);
+        interpreter.root = interpreter.environment;
         if (!interpreter.environment) {
             arena_destroy(&interpreter.heap);
             return false;

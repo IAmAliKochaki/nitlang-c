@@ -8,6 +8,12 @@
 typedef enum {
     AST_LET,
     AST_FUNCTION,
+    AST_CLASS,
+    AST_FIELD,
+    AST_NEW,
+    AST_MEMBER,
+    AST_FIELD_ASSIGN,
+    AST_THIS,
     AST_LAMBDA,
     AST_LIST,
     AST_REFERENCE,
@@ -58,6 +64,22 @@ struct AstNode {
             AstNode *body;
         } function;
         struct {
+            Token parent_name;
+            AstNode *members;
+            const AstNode *parent;
+            const AstNode *constructor;
+            size_t field_count;
+        } class_decl;
+        struct {
+            AstNode *receiver;
+            bool method;
+        } member;
+        struct {
+            AstNode *arguments;
+            size_t count;
+            const AstNode *target;
+        } construct;
+        struct {
             AstNode *elements;
             size_t count;
         } list;
@@ -73,6 +95,7 @@ struct AstNode {
         } return_statement;
         struct {
             AstNode *value;
+            AstNode *member;
         } assign;
         struct {
             AstNode *statements;

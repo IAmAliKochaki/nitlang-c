@@ -9,6 +9,7 @@ typedef enum {
     TYPE_UNIT,
     TYPE_LIST,
     TYPE_FUNCTION,
+    TYPE_OBJECT,
     TYPE_REFERENCE,
 } Type;
 

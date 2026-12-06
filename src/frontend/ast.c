@@ -52,6 +52,14 @@ static void write_parameters(FILE *output, const AstNode *first)
     fputc(')', output);
 }
 
+static void write_arguments(FILE *output, const AstNode *argument)
+{
+    for (; argument; argument = argument->next) {
+        fputc(' ', output);
+        write_node(output, argument);
+    }
+}
+
 static void write_node(FILE *output, const AstNode *node)
 {
     switch (node->kind) {
@@ -61,6 +69,41 @@ static void write_node(FILE *output, const AstNode *node)
         write_annotation(output, node->as.let.annotation);
         fputc(' ', output);
         write_node(output, node->as.let.initializer);
+        break;
+    case AST_CLASS:
+        fputs("(class ", output);
+        write_token(output, node->token);
+        if (node->as.class_decl.parent_name.kind != TOKEN_EOF) {
+            fputs(" extends ", output);
+            write_token(output, node->as.class_decl.parent_name);
+        }
+        write_arguments(output, node->as.class_decl.members);
+        break;
+    case AST_FIELD:
+        fputs("(field ", output);
+        write_token(output, node->token);
+        write_annotation(output, node->as.let.annotation);
+        if (node->as.let.initializer) {
+            fputc(' ', output);
+            write_node(output, node->as.let.initializer);
+        }
+        break;
+    case AST_NEW:
+        fputs("(new ", output);
+        write_token(output, node->token);
+        write_arguments(output, node->as.construct.arguments);
+        break;
+    case AST_MEMBER:
+        fputs("(. ", output);
+        write_node(output, node->as.member.receiver);
+        fputc(' ', output);
+        write_token(output, node->token);
+        break;
+    case AST_FIELD_ASSIGN:
+        fputs("(= ", output);
+        write_node(output, node->as.assign.member);
+        fputc(' ', output);
+        write_node(output, node->as.assign.value);
         break;
     case AST_FUNCTION:
         fputs("(func ", output);
@@ -171,6 +214,7 @@ static void write_node(FILE *output, const AstNode *node)
         break;
     case AST_LITERAL:
     case AST_IDENTIFIER:
+    case AST_THIS:
         write_token(output, node->token);
         return;
     case AST_UNARY:
@@ -191,11 +235,7 @@ static void write_node(FILE *output, const AstNode *node)
     case AST_CALL:
         fputs("(call ", output);
         write_node(output, node->as.call.callee);
-        for (const AstNode *argument = node->as.call.arguments;
-             argument; argument = argument->next) {
-            fputc(' ', output);
-            write_node(output, argument);
-        }
+        write_arguments(output, node->as.call.arguments);
         break;
     }
     fputc(')', output);

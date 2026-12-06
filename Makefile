@@ -23,6 +23,7 @@ test: nitlang
 	sh tests/functions.sh ./nitlang
 	sh tests/functional.sh ./nitlang
 	sh tests/desugaring.sh ./nitlang
+	sh tests/objects.sh ./nitlang
 
 clean:
 	rm -rf build nitlang

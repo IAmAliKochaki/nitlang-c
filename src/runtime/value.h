@@ -10,10 +10,12 @@
 typedef struct Value Value;
 typedef struct List List;
 typedef struct Environment Environment;
+typedef struct Object Object;
 
 typedef struct {
     const struct AstNode *function;
     Environment *environment;
+    Object *receiver;
 } Closure;
 
 struct Value {
@@ -25,7 +27,13 @@ struct Value {
         const List *list;
         Closure closure;
         Value *reference;
+        Object *object;
     } as;
+};
+
+struct Object {
+    const struct AstNode *class_decl;
+    Value fields[];
 };
 
 struct List {

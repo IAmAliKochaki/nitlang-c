@@ -10,6 +10,10 @@ typedef struct {
 static const Keyword keywords[] = {
     {"let", TOKEN_LET},
     {"func", TOKEN_FUNC},
+    {"class", TOKEN_CLASS},
+    {"extends", TOKEN_EXTENDS},
+    {"new", TOKEN_NEW},
+    {"this", TOKEN_THIS},
     {"lambda", TOKEN_LAMBDA},
     {"ref", TOKEN_REF},
     {"return", TOKEN_RETURN},
@@ -168,6 +172,7 @@ Token lexer_next(Lexer *lexer)
     case ']': return finish(lexer, token, TOKEN_RIGHT_BRACKET);
     case '(': return finish(lexer, token, TOKEN_LEFT_PAREN);
     case ')': return finish(lexer, token, TOKEN_RIGHT_PAREN);
+    case '.': return finish(lexer, token, TOKEN_DOT);
     case ',': return finish(lexer, token, TOKEN_COMMA);
     case ':':
         return finish(lexer, token, match(lexer, '=') ? TOKEN_WRITE_REFERENCE : TOKEN_COLON);
@@ -190,4 +195,10 @@ Token lexer_next(Lexer *lexer)
     default:
         return fail(lexer, token, "unexpected character");
     }
+}
+
+bool token_text_equal(Token first, Token second)
+{
+    return first.length == second.length &&
+           (first.length == 0 || memcmp(first.text, second.text, first.length) == 0);
 }

@@ -15,6 +15,10 @@ typedef enum {
     TOKEN_FALSE,
     TOKEN_LET,
     TOKEN_FUNC,
+    TOKEN_CLASS,
+    TOKEN_EXTENDS,
+    TOKEN_NEW,
+    TOKEN_THIS,
     TOKEN_LAMBDA,
     TOKEN_REF,
     TOKEN_RETURN,
@@ -36,6 +40,7 @@ typedef enum {
     TOKEN_LEFT_PAREN,
     TOKEN_RIGHT_PAREN,
     TOKEN_COMMA,
+    TOKEN_DOT,
     TOKEN_COLON,
     TOKEN_PLUS,
     TOKEN_MINUS,
@@ -68,5 +73,6 @@ typedef struct {
 
 void lexer_init(Lexer *lexer, const Source *source);
 Token lexer_next(Lexer *lexer);
+bool token_text_equal(Token first, Token second);
 
 #endif

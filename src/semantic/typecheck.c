@@ -1,12 +1,12 @@
 #include "typecheck.h"
 
-#include <string.h>
-
 #include "arena.h"
 #include "type.h"
 
 typedef struct CheckedType CheckedType;
 typedef struct ParameterType ParameterType;
+typedef struct ClassInfo ClassInfo;
+typedef struct Member Member;
 
 struct ParameterType {
     const CheckedType *type;
@@ -18,6 +18,26 @@ struct CheckedType {
     unsigned depth;
     const CheckedType *inner;  /* Element, referenced type, or return type. */
     const ParameterType *parameters;
+    const ClassInfo *class_info;
+};
+
+struct Member {
+    AstNode *declaration;
+    union {
+        const CheckedType *field;
+        CheckedType *method;
+    } type;
+    Member *next;
+};
+
+struct ClassInfo {
+    AstNode *declaration;
+    const ClassInfo *parent;
+    CheckedType type;
+    Member *members;
+    const Member *constructor;
+    size_t field_count;
+    ClassInfo *next;
 };
 
 static const CheckedType int_type = {.kind = TYPE_INT, .depth = 1};
@@ -36,6 +56,7 @@ typedef struct Scope Scope;
 struct Scope {
     const Scope *parent;
     const AstNode *owner;
+    const CheckedType *receiver;
     Binding *bindings;
     size_t slots;
 };
@@ -43,6 +64,7 @@ struct Scope {
 typedef struct {
     Arena arena;
     CheckedType *function_type;
+    ClassInfo *classes;
     Diagnostic *diagnostic;
 } Checker;
 
@@ -91,10 +113,41 @@ static CheckedType *new_type(Checker *checker, Type kind, const CheckedType *inn
     return set_inner(checker, type, inner, token) ? type : NULL;
 }
 
-static bool same_name(Token first, Token second)
+static const ClassInfo *find_class(const Checker *checker, Token name)
 {
-    return first.length == second.length &&
-           memcmp(first.text, second.text, first.length) == 0;
+    for (const ClassInfo *class_info = checker->classes; class_info; class_info = class_info->next) {
+        if (token_text_equal(class_info->declaration->token, name)) {
+            return class_info;
+        }
+    }
+    return NULL;
+}
+
+static const Member *find_own_member(const ClassInfo *class_info, Token name)
+{
+    for (const Member *member = class_info->members; member; member = member->next) {
+        if (token_text_equal(member->declaration->token, name)) {
+            return member;
+        }
+    }
+    return NULL;
+}
+
+static const Member *find_member(const ClassInfo *class_info, Token name)
+{
+    for (; class_info; class_info = class_info->parent) {
+        const Member *member = find_own_member(class_info, name);
+        if (member) {
+            return member;
+        }
+    }
+    return NULL;
+}
+
+static bool is_constructor(Token name)
+{
+    Token init = {.text = "init", .length = sizeof("init") - 1};
+    return token_text_equal(name, init);
 }
 
 static const CheckedType *annotation_type(Checker *checker, const AstNode *annotation);
@@ -142,6 +195,13 @@ static const CheckedType *annotation_type(Checker *checker, const AstNode *annot
     case TOKEN_INT_TYPE: return &int_type;
     case TOKEN_BOOL_TYPE: return &bool_type;
     case TOKEN_STRING_TYPE: return &string_type;
+    case TOKEN_IDENTIFIER: {
+        const ClassInfo *class_info = find_class(checker, annotation->token);
+        if (!class_info) {
+            return type_error(checker, annotation->token, "unknown class in type annotation");
+        }
+        return &class_info->type;
+    }
     default:
         break;
     }
@@ -164,6 +224,9 @@ static bool same_type(const CheckedType *left, const CheckedType *right)
     }
     if (!left || !right || left->kind != right->kind) {
         return false;
+    }
+    if (left->kind == TYPE_OBJECT) {
+        return left->class_info == right->class_info;
     }
     if (left->kind == TYPE_FUNCTION) {
         const ParameterType *first = left->parameters;
@@ -192,13 +255,21 @@ static bool assignable(const CheckedType *expected, const CheckedType *actual)
         expected = expected->inner;
         actual = actual->inner;
     }
+    if (expected && actual && expected->kind == TYPE_OBJECT && actual->kind == TYPE_OBJECT) {
+        for (const ClassInfo *class_info = actual->class_info; class_info; class_info = class_info->parent) {
+            if (class_info == expected->class_info) {
+                return true;
+            }
+        }
+        return false;
+    }
     return same_type(expected, actual);
 }
 
 static const Binding *find_local(const Scope *scope, Token name)
 {
     for (const Binding *binding = scope->bindings; binding; binding = binding->next) {
-        if (same_name(name, binding->declaration->token)) {
+        if (token_text_equal(name, binding->declaration->token)) {
             return binding;
         }
     }
@@ -337,16 +408,38 @@ static const CheckedType *check_map(Checker *checker, const Scope *scope, AstNod
     return new_type(checker, TYPE_LIST, callback->inner, node->token);
 }
 
+static bool check_arguments(Checker *checker, const Scope *scope, AstNode *argument,
+                            const ParameterType *parameter, Token callee)
+{
+    while (argument && parameter) {
+        const CheckedType *actual = check_expression(checker, scope, argument);
+        if (!actual) {
+            return false;
+        }
+        if (!assignable(parameter->type, actual)) {
+            type_error(checker, argument->token, "argument type does not match parameter");
+            return false;
+        }
+        argument = argument->next;
+        parameter = parameter->next;
+    }
+    if (argument || parameter) {
+        type_error(checker, callee, "wrong number of arguments");
+        return false;
+    }
+    return true;
+}
+
 static const CheckedType *check_call(Checker *checker, const Scope *scope, AstNode *call)
 {
     AstNode *callee = call->as.call.callee;
     if (callee->kind == AST_IDENTIFIER && !resolve(scope, callee->token)) {
         Token print = {.text = "print", .length = sizeof("print") - 1};
         Token map = {.text = "map", .length = sizeof("map") - 1};
-        if (same_name(callee->token, print)) {
+        if (token_text_equal(callee->token, print)) {
             return check_print(checker, scope, call);
         }
-        if (same_name(callee->token, map)) {
+        if (token_text_equal(callee->token, map)) {
             return check_map(checker, scope, call);
         }
         return type_error(checker, callee->token, "undefined callable");
@@ -360,21 +453,8 @@ static const CheckedType *check_call(Checker *checker, const Scope *scope, AstNo
         return type_error(checker, callee->token, "value is not callable");
     }
 
-    AstNode *argument = call->as.call.arguments;
-    const ParameterType *parameter = function->parameters;
-    while (argument && parameter) {
-        const CheckedType *actual = check_expression(checker, scope, argument);
-        if (!actual) {
-            return NULL;
-        }
-        if (!assignable(parameter->type, actual)) {
-            return type_error(checker, argument->token, "argument type does not match parameter");
-        }
-        argument = argument->next;
-        parameter = parameter->next;
-    }
-    if (argument || parameter) {
-        return type_error(checker, callee->token, "wrong number of arguments");
+    if (!check_arguments(checker, scope, call->as.call.arguments, function->parameters, callee->token)) {
+        return NULL;
     }
 
     call->as.call.builtin = BUILTIN_NONE;
@@ -459,6 +539,60 @@ static const CheckedType *check_if_expression(Checker *checker, const Scope *sco
     return first;
 }
 
+static const CheckedType *check_this(Checker *checker, const Scope *scope, AstNode *node)
+{
+    for (; scope; scope = scope->parent) {
+        if (scope->receiver) {
+            node->binding_scope = scope->owner;
+            node->binding_slot = 0;
+            return scope->receiver;
+        }
+    }
+    return type_error(checker, node->token, "'this' is only available in a class");
+}
+
+static const CheckedType *check_new(Checker *checker, const Scope *scope, AstNode *node)
+{
+    const ClassInfo *class_info = find_class(checker, node->token);
+    if (!class_info) {
+        return type_error(checker, node->token, "unknown class after 'new'");
+    }
+    const Member *constructor = class_info->constructor;
+    const ParameterType *parameters = constructor ? constructor->type.method->parameters : NULL;
+    if (!check_arguments(checker, scope, node->as.construct.arguments, parameters, node->token)) {
+        return NULL;
+    }
+    node->as.construct.target = class_info->declaration;
+    return &class_info->type;
+}
+
+static const CheckedType *check_member(Checker *checker, const Scope *scope, AstNode *node)
+{
+    const CheckedType *receiver = check_expression(checker, scope, node->as.member.receiver);
+    if (!receiver) {
+        return NULL;
+    }
+    if (receiver->kind != TYPE_OBJECT) {
+        return type_error(checker, node->token, "member access requires an object");
+    }
+    if (is_constructor(node->token)) {
+        return type_error(checker, node->token, "a constructor can only be called with 'new'");
+    }
+    const Member *member = find_member(receiver->class_info, node->token);
+    if (!member) {
+        return type_error(checker, node->token, "unknown member on the receiver's type");
+    }
+    node->as.member.method = member->declaration->kind == AST_FUNCTION;
+    if (node->as.member.method) {
+        if (!member->type.method->inner) {
+            return type_error(checker, node->token, "method needs an explicit return type here");
+        }
+        return member->type.method;
+    }
+    node->binding_slot = member->declaration->binding_slot;
+    return member->type.field;
+}
+
 static const CheckedType *check_expression(Checker *checker, const Scope *scope, AstNode *node)
 {
     switch (node->kind) {
@@ -468,6 +602,12 @@ static const CheckedType *check_expression(Checker *checker, const Scope *scope,
         case TOKEN_STRING: return &string_type;
         default: return &bool_type;
         }
+    case AST_THIS:
+        return check_this(checker, scope, node);
+    case AST_NEW:
+        return check_new(checker, scope, node);
+    case AST_MEMBER:
+        return check_member(checker, scope, node);
     case AST_IDENTIFIER: {
         const Binding *binding = resolve(scope, node->token);
         if (!binding) {
@@ -570,29 +710,37 @@ static bool returns_value(const AstNode *node)
     }
 }
 
-static bool check_function(Checker *checker, Scope *scope, AstNode *node)
+static CheckedType *declared_signature(Checker *checker, const AstNode *node, bool constructor)
 {
     const AstNode *annotation = node->as.function.return_annotation;
-    AstNode *body = node->as.function.body;
     const CheckedType *returns = NULL;
-    if (annotation) {
+    if (constructor) {
+        if (annotation) {
+            type_error(checker, annotation->token, "constructor cannot declare a return type");
+            return NULL;
+        }
+        returns = &unit_type;
+    } else if (annotation) {
         returns = annotation_type(checker, annotation);
         if (!returns) {
-            return false;
+            return NULL;
         }
-    } else if (!returns_value(body)) {
+    } else if (!returns_value(node->as.function.body)) {
         returns = &unit_type;
     }
-    CheckedType *type = signature_type(checker, node->token, node->as.function.parameters, returns);
-    if (!type || !define(checker, scope, node, type)) {
-        return false;
-    }
+    return signature_type(checker, node->token, node->as.function.parameters, returns);
+}
 
-    Scope parameters = {.parent = scope, .owner = node};
+static bool check_function_body(Checker *checker, const Scope *scope, AstNode *node,
+                                CheckedType *type, const CheckedType *receiver)
+{
+    Scope parameters = {.parent = scope, .owner = node, .receiver = receiver,
+                        .slots = receiver ? 1 : 0};
     if (!define_parameters(checker, &parameters, node, type->parameters)) {
         return false;
     }
 
+    AstNode *body = node->as.function.body;
     CheckedType *enclosing_type = checker->function_type;
     checker->function_type = type;
     bool valid = check_statement(checker, &parameters, body);
@@ -606,6 +754,143 @@ static bool check_function(Checker *checker, Scope *scope, AstNode *node)
     if (type->inner != &unit_type && can_fall_through(body)) {
         type_error(checker, node->token, "function can reach its end without returning a value");
         return false;
+    }
+    return true;
+}
+
+static bool check_function(Checker *checker, Scope *scope, AstNode *node)
+{
+    CheckedType *type = declared_signature(checker, node, false);
+    return type && define(checker, scope, node, type) &&
+           check_function_body(checker, scope, node, type, NULL);
+}
+
+static bool check_field_initializer(Checker *checker, const Scope *scope, const Member *member)
+{
+    AstNode *initializer = member->declaration->as.let.initializer;
+    if (!initializer) {
+        return true;
+    }
+    const CheckedType *value = check_expression(checker, scope, initializer);
+    if (!value) {
+        return false;
+    }
+    if (!assignable(member->type.field, value)) {
+        type_error(checker, initializer->token, "initializer does not match the field type");
+        return false;
+    }
+    return true;
+}
+
+static bool declare_members(Checker *checker, ClassInfo *class_info)
+{
+    AstNode *node = class_info->declaration;
+    Member **tail = &class_info->members;
+    for (AstNode *declaration = node->as.class_decl.members;
+         declaration; declaration = declaration->next) {
+        if (find_own_member(class_info, declaration->token)) {
+            type_error(checker, declaration->token, "member already declared in this class");
+            return false;
+        }
+        const Member *inherited = find_member(class_info->parent, declaration->token);
+        bool field = declaration->kind == AST_FIELD;
+        bool constructor = is_constructor(declaration->token);
+        if (field && constructor) {
+            type_error(checker, declaration->token, "'init' is reserved for the constructor");
+            return false;
+        }
+        if (inherited && (field || inherited->declaration->kind == AST_FIELD)) {
+            type_error(checker, declaration->token, "member conflicts with an inherited field or method");
+            return false;
+        }
+
+        Member *member = arena_alloc(&checker->arena, sizeof(*member));
+        if (!member) {
+            memory_error(checker, declaration->token);
+            return false;
+        }
+        *member = (Member){.declaration = declaration};
+        if (field) {
+            member->type.field = annotation_type(checker, declaration->as.let.annotation);
+            if (!member->type.field) {
+                return false;
+            }
+            declaration->binding_slot = class_info->field_count++;
+        } else {
+            member->type.method = declared_signature(checker, declaration, constructor);
+            if (!member->type.method) {
+                return false;
+            }
+            if (constructor) {
+                class_info->constructor = member;
+            }
+        }
+        *tail = member;
+        tail = &member->next;
+    }
+    return true;
+}
+
+static bool check_class(Checker *checker, const Scope *scope, AstNode *node)
+{
+    if (scope->parent) {
+        type_error(checker, node->token, "classes must be declared at the top level");
+        return false;
+    }
+    if (find_class(checker, node->token)) {
+        type_error(checker, node->token, "class already declared");
+        return false;
+    }
+
+    const ClassInfo *parent = NULL;
+    Token parent_name = node->as.class_decl.parent_name;
+    if (parent_name.kind != TOKEN_EOF) {
+        parent = find_class(checker, parent_name);
+        if (!parent) {
+            type_error(checker, parent_name, "superclass must be declared before its subclass");
+            return false;
+        }
+    }
+
+    ClassInfo *class_info = arena_alloc(&checker->arena, sizeof(*class_info));
+    if (!class_info) {
+        memory_error(checker, node->token);
+        return false;
+    }
+    *class_info = (ClassInfo){.declaration = node, .parent = parent, .next = checker->classes,
+                             .type = {.kind = TYPE_OBJECT, .depth = 1, .class_info = class_info},
+                             .field_count = parent ? parent->field_count : 0,
+                             .constructor = parent ? parent->constructor : NULL};
+    checker->classes = class_info;
+    if (!declare_members(checker, class_info)) {
+        return false;
+    }
+
+    node->as.class_decl.parent = parent ? parent->declaration : NULL;
+    node->as.class_decl.field_count = class_info->field_count;
+    node->as.class_decl.constructor = class_info->constructor ? class_info->constructor->declaration : NULL;
+
+    for (const Member *member = class_info->members; member; member = member->next) {
+        AstNode *declaration = member->declaration;
+        if (declaration->kind != AST_FUNCTION) {
+            continue;
+        }
+        if (!check_function_body(checker, scope, declaration, member->type.method, &class_info->type)) {
+            return false;
+        }
+        const Member *inherited = find_member(parent, declaration->token);
+        if (inherited && !is_constructor(declaration->token) &&
+            !same_type(inherited->type.method, member->type.method)) {
+            type_error(checker, declaration->token, "override must preserve the inherited method signature");
+            return false;
+        }
+    }
+
+    Scope fields = {.parent = scope, .owner = node, .receiver = &class_info->type, .slots = 1};
+    for (const Member *member = class_info->members; member; member = member->next) {
+        if (member->declaration->kind == AST_FIELD && !check_field_initializer(checker, &fields, member)) {
+            return false;
+        }
     }
     return true;
 }
@@ -685,6 +970,29 @@ static bool check_assignment(Checker *checker, const Scope *scope, AstNode *node
     return true;
 }
 
+static bool check_field_assignment(Checker *checker, const Scope *scope, AstNode *node)
+{
+    AstNode *member = node->as.assign.member;
+    const CheckedType *target = check_member(checker, scope, member);
+    if (!target) {
+        return false;
+    }
+    if (member->as.member.method) {
+        type_error(checker, member->token, "cannot assign to a method");
+        return false;
+    }
+    AstNode *value = node->as.assign.value;
+    const CheckedType *actual = check_expression(checker, scope, value);
+    if (!actual) {
+        return false;
+    }
+    if (!assignable(target, actual)) {
+        type_error(checker, value->token, "assignment does not match the field type");
+        return false;
+    }
+    return true;
+}
+
 static bool check_condition(Checker *checker, const Scope *scope, AstNode *condition)
 {
     const CheckedType *type = check_expression(checker, scope, condition);
@@ -713,6 +1021,8 @@ static bool check_statement(Checker *checker, Scope *scope, AstNode *node)
     switch (node->kind) {
     case AST_FUNCTION:
         return check_function(checker, scope, node);
+    case AST_CLASS:
+        return check_class(checker, scope, node);
     case AST_RETURN:
         return check_return(checker, scope, node);
     case AST_LET:
@@ -720,6 +1030,8 @@ static bool check_statement(Checker *checker, Scope *scope, AstNode *node)
     case AST_ASSIGN:
     case AST_REF_WRITE:
         return check_assignment(checker, scope, node);
+    case AST_FIELD_ASSIGN:
+        return check_field_assignment(checker, scope, node);
     case AST_BLOCK: {
         Scope block = {.parent = scope, .owner = node};
         bool valid = check_statements(checker, &block, node->as.block.statements);

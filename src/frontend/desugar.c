@@ -150,6 +150,16 @@ static bool lower_node(Desugar *lowering, AstNode *node)
         return lower_node(lowering, node->as.if_expression.condition) &&
                lower_node(lowering, node->as.if_expression.when_true) &&
                lower_node(lowering, node->as.if_expression.when_false);
+    case AST_CLASS:
+        return lower_nodes(lowering, node->as.class_decl.members);
+    case AST_NEW:
+        return lower_nodes(lowering, node->as.construct.arguments);
+    case AST_MEMBER:
+        return lower_node(lowering, node->as.member.receiver);
+    case AST_FIELD_ASSIGN:
+        return lower_node(lowering, node->as.assign.member) &&
+               lower_node(lowering, node->as.assign.value);
+    case AST_FIELD:
     case AST_LET:
         return lower_node(lowering, node->as.let.initializer);
     case AST_ASSIGN:
@@ -181,6 +191,7 @@ static bool lower_node(Desugar *lowering, AstNode *node)
                lower_nodes(lowering, node->as.call.arguments);
     case AST_LITERAL:
     case AST_IDENTIFIER:
+    case AST_THIS:
     case AST_REFERENCE:
     case AST_PARAMETER:
     case AST_TYPE:
