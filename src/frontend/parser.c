@@ -9,6 +9,7 @@ enum {
     PRECEDENCE_PREFIX,
     PRECEDENCE_CALL,
     MAX_EXPRESSION_DEPTH = 256,
+    MAX_BLOCK_DEPTH = 256,
 };
 
 typedef struct {
@@ -17,6 +18,7 @@ typedef struct {
     Ast *ast;
     ParseResult result;
     unsigned nesting;
+    unsigned block_depth;
 } Parser;
 
 static void report(Parser *parser, ParseStatus status, Token token,
@@ -275,33 +277,175 @@ static AstNode *parse_let(Parser *parser)
     return statement;
 }
 
-ParseResult parse_source(const Source *source, Ast *ast)
+static TokenKind next_non_newline(const Parser *parser)
 {
-    *ast = (Ast){0};
-    Parser parser = {.ast = ast};
-    lexer_init(&parser.lexer, source);
-    advance(&parser);
+    Lexer lookahead = parser->lexer;
+    Token token = parser->current;
+    while (token.kind == TOKEN_NEWLINE) {
+        token = lexer_next(&lookahead);
+    }
+    return token.kind;
+}
 
-    AstNode **tail = &ast->statements;
-    while (parser.result.status == PARSE_OK && parser.current.kind != TOKEN_EOF) {
-        if (at_separator(&parser)) {
-            advance(&parser);
+static void parse_statements(Parser *parser, TokenKind end, AstNode **tail);
+
+static AstNode *parse_block(Parser *parser)
+{
+    Token open = parser->current;
+    if (parser->block_depth == MAX_BLOCK_DEPTH) {
+        report(parser, PARSE_SYNTAX_ERROR, open, "block is too deeply nested");
+        return NULL;
+    }
+    if (!expect(parser, TOKEN_LEFT_BRACE, "expected '{' to start block")) {
+        return NULL;
+    }
+    AstNode *block = new_node(parser, AST_BLOCK, open, 0);
+    if (!block) {
+        return NULL;
+    }
+
+    ++parser->block_depth;
+    parse_statements(parser, TOKEN_RIGHT_BRACE, &block->as.block.statements);
+    --parser->block_depth;
+    if (!expect(parser, TOKEN_RIGHT_BRACE, "expected '}' to end block")) {
+        return NULL;
+    }
+    return block;
+}
+
+static AstNode *parse_assignment(Parser *parser, Token name)
+{
+    advance(parser);
+    advance(parser);
+    skip_newlines(parser);
+    AstNode *value = parse_expression(parser, PRECEDENCE_LOWEST, false);
+    if (!value) {
+        return NULL;
+    }
+
+    AstNode *assignment = new_node(parser, AST_ASSIGN, name, 0);
+    if (assignment) {
+        assignment->as.assign.value = value;
+    }
+    return assignment;
+}
+
+static AstNode *parse_if(Parser *parser)
+{
+    Token keyword = advance(parser);
+    AstNode *condition = parse_expression(parser, PRECEDENCE_LOWEST, false);
+    if (!condition) {
+        return NULL;
+    }
+    skip_newlines(parser);
+    if (!expect(parser, TOKEN_THEN, "expected 'then' after condition")) {
+        return NULL;
+    }
+    skip_newlines(parser);
+    AstNode *then_block = parse_block(parser);
+    if (!then_block) {
+        return NULL;
+    }
+
+    AstNode *else_block = NULL;
+    if (next_non_newline(parser) == TOKEN_ELSE) {
+        skip_newlines(parser);
+        advance(parser);
+        skip_newlines(parser);
+        else_block = parse_block(parser);
+        if (!else_block) {
+            return NULL;
+        }
+    }
+
+    AstNode *conditional = new_node(parser, AST_IF, keyword, 0);
+    if (conditional) {
+        conditional->as.conditional.condition = condition;
+        conditional->as.conditional.then_block = then_block;
+        conditional->as.conditional.else_block = else_block;
+    }
+    return conditional;
+}
+
+static AstNode *parse_while(Parser *parser)
+{
+    Token keyword = advance(parser);
+    AstNode *condition = parse_expression(parser, PRECEDENCE_LOWEST, false);
+    if (!condition) {
+        return NULL;
+    }
+    skip_newlines(parser);
+    if (!expect(parser, TOKEN_DO, "expected 'do' after condition")) {
+        return NULL;
+    }
+    skip_newlines(parser);
+    AstNode *body = parse_block(parser);
+    if (!body) {
+        return NULL;
+    }
+
+    AstNode *loop = new_node(parser, AST_WHILE, keyword, 0);
+    if (loop) {
+        loop->as.loop.condition = condition;
+        loop->as.loop.body = body;
+    }
+    return loop;
+}
+
+static AstNode *parse_statement(Parser *parser)
+{
+    Token token = parser->current;
+    switch (token.kind) {
+    case TOKEN_LET:
+        return parse_let(parser);
+    case TOKEN_IF:
+        return parse_if(parser);
+    case TOKEN_WHILE:
+        return parse_while(parser);
+    case TOKEN_LEFT_BRACE:
+        return parse_block(parser);
+    case TOKEN_IDENTIFIER: {
+        Lexer lookahead = parser->lexer;
+        if (lexer_next(&lookahead).kind == TOKEN_ASSIGN) {
+            return parse_assignment(parser, token);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    return parse_expression(parser, PRECEDENCE_LOWEST, false);
+}
+
+static void parse_statements(Parser *parser, TokenKind end, AstNode **tail)
+{
+    while (parser->result.status == PARSE_OK &&
+           parser->current.kind != TOKEN_EOF && parser->current.kind != end) {
+        if (at_separator(parser)) {
+            advance(parser);
             continue;
         }
 
-        AstNode *statement = parser.current.kind == TOKEN_LET
-            ? parse_let(&parser)
-            : parse_expression(&parser, PRECEDENCE_LOWEST, false);
+        AstNode *statement = parse_statement(parser);
         if (!statement) {
             break;
         }
         *tail = statement;
         tail = &statement->next;
 
-        if (parser.current.kind != TOKEN_EOF && !at_separator(&parser)) {
-            report(&parser, PARSE_SYNTAX_ERROR, parser.current, "expected end of statement");
+        if (parser->current.kind != TOKEN_EOF && parser->current.kind != end &&
+            !at_separator(parser)) {
+            report(parser, PARSE_SYNTAX_ERROR, parser->current, "expected end of statement");
         }
     }
+}
 
+ParseResult parse_source(const Source *source, Ast *ast)
+{
+    *ast = (Ast){0};
+    Parser parser = {.ast = ast};
+    lexer_init(&parser.lexer, source);
+    advance(&parser);
+    parse_statements(&parser, TOKEN_EOF, &ast->statements);
     return parser.result;
 }

@@ -1,17 +1,21 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "interpreter.h"
 #include "parser.h"
 #include "source.h"
+#include "typecheck.h"
 
 int main(int argc, char **argv)
 {
-    if (argc != 3 || strcmp(argv[1], "--ast") != 0) {
-        fprintf(stderr, "Usage: %s --ast FILE.nit\n", argv[0]);
+    bool dump_ast = argc == 3 && strcmp(argv[1], "--ast") == 0;
+    bool run = argc == 2 && argv[1][0] != '-';
+    if (!dump_ast && !run) {
+        fprintf(stderr, "Usage: %s [--ast] FILE.nit\n", argv[0]);
         return 2;
     }
 
-    const char *path = argv[2];
+    const char *path = argv[dump_ast ? 2 : 1];
     const char *error;
     Source source;
     if (!source_read(&source, path, &error)) {
@@ -21,16 +25,29 @@ int main(int argc, char **argv)
 
     Ast ast;
     ParseResult result = parse_source(&source, &ast);
-    if (result.status == PARSE_OK) {
-        ast_dump(stdout, &ast);
-    } else {
+    Diagnostic diagnostic = {0};
+    bool success = false;
+    if (result.status != PARSE_OK) {
         const char *category = result.status == PARSE_SYNTAX_ERROR
             ? "Syntax Error" : "Internal Error";
-        fprintf(stderr, "%s:%zu:%zu: %s: %s\n", path,
-                result.position.line, result.position.column, category, result.message);
+        diagnostic = (Diagnostic){result.position, category, result.message};
+    } else if (dump_ast) {
+        ast_dump(stdout, &ast);
+        success = true;
+    } else {
+        size_t slot_count;
+        success = typecheck(&ast, &slot_count, &diagnostic) &&
+                  interpret(&ast, slot_count, stdout, &diagnostic);
     }
 
+    if (!success) {
+        fprintf(stderr, "%s:%zu:%zu: %s: %s\n", path, diagnostic.position.line,
+                diagnostic.position.column, diagnostic.category, diagnostic.message);
+    } else if (fflush(stdout) != 0) {
+        fprintf(stderr, "%s: Runtime Error: could not write output\n", path);
+        success = false;
+    }
     ast_destroy(&ast);
     source_destroy(&source);
-    return result.status == PARSE_OK ? 0 : 1;
+    return success ? 0 : 1;
 }

@@ -7,6 +7,10 @@
 
 typedef enum {
     AST_LET,
+    AST_ASSIGN,
+    AST_BLOCK,
+    AST_IF,
+    AST_WHILE,
     AST_LITERAL,
     AST_IDENTIFIER,
     AST_UNARY,
@@ -20,6 +24,7 @@ struct AstNode {
     AstKind kind;
     Token token;
     unsigned height;
+    size_t binding_slot;  /* Resolved for declarations, reads, and assignments. */
     AstNode *next;
     AstNode *allocation_next;
     union {
@@ -27,6 +32,21 @@ struct AstNode {
             Token annotation;
             AstNode *initializer;
         } let;
+        struct {
+            AstNode *value;
+        } assign;
+        struct {
+            AstNode *statements;
+        } block;
+        struct {
+            AstNode *condition;
+            AstNode *then_block;
+            AstNode *else_block;
+        } conditional;
+        struct {
+            AstNode *condition;
+            AstNode *body;
+        } loop;
         struct {
             AstNode *operand;
         } unary;

@@ -1,9 +1,10 @@
 CFLAGS ?= -std=c17 -O2 -Wall -Wextra -Wpedantic
 
 SOURCES = src/main.c src/common/source.c src/frontend/lexer.c \
-          src/frontend/parser.c src/frontend/ast.c
+          src/frontend/parser.c src/frontend/ast.c \
+          src/semantic/typecheck.c src/runtime/value.c src/interpreter/interpreter.c
 OBJECTS = $(patsubst src/%.c,build/%.o,$(SOURCES))
-HEADERS = -Isrc/common -Isrc/frontend
+HEADERS = -Isrc/common -Isrc/frontend -Isrc/semantic -Isrc/runtime -Isrc/interpreter
 
 .PHONY: all clean test
 
@@ -18,6 +19,7 @@ build/%.o: src/%.c
 
 test: nitlang
 	sh tests/frontend.sh ./nitlang
+	sh tests/interpreter.sh ./nitlang
 
 clean:
 	rm -rf build nitlang

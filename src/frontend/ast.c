@@ -43,6 +43,36 @@ static void write_node(FILE *output, const AstNode *node)
         fputc(' ', output);
         write_node(output, node->as.let.initializer);
         break;
+    case AST_ASSIGN:
+        fputs("(= ", output);
+        write_token(output, node->token);
+        fputc(' ', output);
+        write_node(output, node->as.assign.value);
+        break;
+    case AST_BLOCK:
+        fputs("(block", output);
+        for (const AstNode *statement = node->as.block.statements;
+             statement; statement = statement->next) {
+            fputc(' ', output);
+            write_node(output, statement);
+        }
+        break;
+    case AST_IF:
+        fputs("(if ", output);
+        write_node(output, node->as.conditional.condition);
+        fputc(' ', output);
+        write_node(output, node->as.conditional.then_block);
+        if (node->as.conditional.else_block) {
+            fputc(' ', output);
+            write_node(output, node->as.conditional.else_block);
+        }
+        break;
+    case AST_WHILE:
+        fputs("(while ", output);
+        write_node(output, node->as.loop.condition);
+        fputc(' ', output);
+        write_node(output, node->as.loop.body);
+        break;
     case AST_LITERAL:
     case AST_IDENTIFIER:
         write_token(output, node->token);
