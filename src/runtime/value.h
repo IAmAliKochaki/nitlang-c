@@ -41,10 +41,9 @@ struct List {
     Value items[];
 };
 
-bool value_parse_int(Token token, bool negative, int64_t *result);
-const char *value_arithmetic(TokenKind operator, int64_t left, int64_t right,
-                             int64_t *result);
-bool value_equal(Value left, Value right);
-void value_print(FILE *output, Value value);
+const char *value_literal(Token token, bool negative, Value *result);
+const char *value_negate(Value operand, Value *result);
+const char *value_binary(TokenKind operator, Value left, Value right, Value *result);
+bool value_print_line(FILE *output, const Value *values, size_t count);
 
 #endif

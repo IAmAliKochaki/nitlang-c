@@ -1,19 +1,23 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "compiler.h"
 #include "desugar.h"
 #include "interpreter.h"
 #include "parser.h"
 #include "source.h"
 #include "typecheck.h"
+#include "vm.h"
 
 int main(int argc, char **argv)
 {
     bool dump_ast = argc == 3 && strcmp(argv[1], "--ast") == 0;
     bool dump_core = argc == 3 && strcmp(argv[1], "--core-ast") == 0;
+    bool dump_bytecode = argc == 3 && strcmp(argv[1], "--bytecode") == 0;
+    bool run_vm = argc == 3 && strcmp(argv[1], "--vm") == 0;
     bool run = argc == 2 && argv[1][0] != '-';
-    if (!dump_ast && !dump_core && !run) {
-        fprintf(stderr, "Usage: %s [--ast | --core-ast] FILE.nit\n", argv[0]);
+    if (!dump_ast && !dump_core && !dump_bytecode && !run_vm && !run) {
+        fprintf(stderr, "Usage: %s [--ast | --core-ast | --bytecode | --vm] FILE.nit\n", argv[0]);
         return 2;
     }
 
@@ -43,8 +47,22 @@ int main(int argc, char **argv)
             success = true;
         } else {
             size_t slot_count;
-            success = typecheck(&ast, &slot_count, &diagnostic) &&
-                      interpret(&ast, slot_count, stdout, &diagnostic, &uncaught_exception);
+            if (typecheck(&ast, &slot_count, &diagnostic)) {
+                if (run) {
+                    success = interpret(&ast, slot_count, stdout, &diagnostic, &uncaught_exception);
+                } else {
+                    Bytecode bytecode;
+                    if (compile_bytecode(&ast, slot_count, &bytecode, &diagnostic)) {
+                        if (dump_bytecode) {
+                            bytecode_dump(stdout, &bytecode);
+                            success = true;
+                        } else {
+                            success = vm_run(&bytecode, stdout, &diagnostic);
+                        }
+                    }
+                    bytecode_destroy(&bytecode);
+                }
+            }
         }
     }
 

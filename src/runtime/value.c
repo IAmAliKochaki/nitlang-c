@@ -4,7 +4,7 @@
 
 static const char overflow[] = "integer overflow";
 
-bool value_parse_int(Token token, bool negative, int64_t *result)
+static bool value_parse_int(Token token, bool negative, int64_t *result)
 {
     uint64_t limit = (uint64_t)INT64_MAX + (negative ? 1u : 0u);
     uint64_t magnitude = 0;
@@ -38,7 +38,7 @@ static bool multiplication_overflows(int64_t left, int64_t right)
     return false;
 }
 
-const char *value_arithmetic(TokenKind operator, int64_t left, int64_t right,
+static const char *value_arithmetic(TokenKind operator, int64_t left, int64_t right,
                              int64_t *result)
 {
     switch (operator) {
@@ -120,7 +120,7 @@ static bool string_equal(Token first, Token second)
     }
 }
 
-bool value_equal(Value left, Value right)
+static bool value_equal(Value left, Value right)
 {
     switch (left.type) {
     case TYPE_INT: return left.as.integer == right.as.integer;
@@ -130,7 +130,7 @@ bool value_equal(Value left, Value right)
     }
 }
 
-void value_print(FILE *output, Value value)
+static void value_print(FILE *output, Value value)
 {
     switch (value.type) {
     case TYPE_INT:
@@ -160,4 +160,74 @@ void value_print(FILE *output, Value value)
     default:
         break;
     }
+}
+
+const char *value_literal(Token token, bool negative, Value *result)
+{
+    switch (token.kind) {
+    case TOKEN_INTEGER:
+        *result = (Value){.type = TYPE_INT};
+        if (!value_parse_int(token, negative, &result->as.integer)) {
+            return "integer literal out of range";
+        }
+        break;
+    case TOKEN_STRING:
+        *result = (Value){.type = TYPE_STRING, .as.string = token};
+        break;
+    case TOKEN_TRUE:
+    case TOKEN_FALSE:
+        *result = (Value){.type = TYPE_BOOL, .as.boolean = token.kind == TOKEN_TRUE};
+        break;
+    default:
+        return "invalid literal";
+    }
+    return NULL;
+}
+
+const char *value_negate(Value operand, Value *result)
+{
+    if (operand.as.integer == INT64_MIN) {
+        return overflow;
+    }
+    *result = (Value){.type = TYPE_INT, .as.integer = -operand.as.integer};
+    return NULL;
+}
+
+const char *value_binary(TokenKind operator, Value left, Value right, Value *result)
+{
+    switch (operator) {
+    case TOKEN_EQUAL:
+        *result = (Value){.type = TYPE_BOOL, .as.boolean = value_equal(left, right)};
+        return NULL;
+    case TOKEN_NOT_EQUAL:
+        *result = (Value){.type = TYPE_BOOL, .as.boolean = !value_equal(left, right)};
+        return NULL;
+    case TOKEN_LESS:
+        *result = (Value){.type = TYPE_BOOL, .as.boolean = left.as.integer < right.as.integer};
+        return NULL;
+    case TOKEN_LESS_EQUAL:
+        *result = (Value){.type = TYPE_BOOL, .as.boolean = left.as.integer <= right.as.integer};
+        return NULL;
+    case TOKEN_GREATER:
+        *result = (Value){.type = TYPE_BOOL, .as.boolean = left.as.integer > right.as.integer};
+        return NULL;
+    case TOKEN_GREATER_EQUAL:
+        *result = (Value){.type = TYPE_BOOL, .as.boolean = left.as.integer >= right.as.integer};
+        return NULL;
+    default:
+        *result = (Value){.type = TYPE_INT};
+        return value_arithmetic(operator, left.as.integer, right.as.integer, &result->as.integer);
+    }
+}
+
+bool value_print_line(FILE *output, const Value *values, size_t count)
+{
+    for (size_t index = 0; index < count; ++index) {
+        if (index > 0) {
+            fputc(' ', output);
+        }
+        value_print(output, values[index]);
+    }
+    fputc('\n', output);
+    return !ferror(output);
 }

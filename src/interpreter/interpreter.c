@@ -96,44 +96,25 @@ static Value capture(const Interpreter *interpreter, const AstNode *node)
 static bool evaluate(Interpreter *interpreter, const AstNode *node, Value *result);
 static Flow execute(Interpreter *interpreter, const AstNode *node, Value *returned);
 
-static bool evaluate_integer(Interpreter *interpreter, Token token, bool negative,
-                             Value *result)
+static bool evaluate_literal(Interpreter *interpreter, Token token, bool negative, Value *result)
 {
-    *result = (Value){.type = TYPE_INT};
-    if (!value_parse_int(token, negative, &result->as.integer)) {
-        return execution_error(interpreter, token, "Runtime Error", "integer literal out of range");
-    }
-    return true;
-}
-
-static bool evaluate_literal(Interpreter *interpreter, Token token, Value *result)
-{
-    if (token.kind == TOKEN_INTEGER) {
-        return evaluate_integer(interpreter, token, false, result);
-    }
-    if (token.kind == TOKEN_STRING) {
-        *result = (Value){.type = TYPE_STRING, .as.string = token};
-    } else {
-        *result = (Value){.type = TYPE_BOOL, .as.boolean = token.kind == TOKEN_TRUE};
-    }
-    return true;
+    const char *error = value_literal(token, negative, result);
+    return !error || execution_error(interpreter, token, "Runtime Error", error);
 }
 
 static bool evaluate_unary(Interpreter *interpreter, const AstNode *node, Value *result)
 {
     const AstNode *operand = node->as.unary.operand;
     if (operand->kind == AST_LITERAL && operand->token.kind == TOKEN_INTEGER) {
-        return evaluate_integer(interpreter, operand->token, true, result);
+        return evaluate_literal(interpreter, operand->token, true, result);
     }
 
-    if (!evaluate(interpreter, operand, result)) {
+    Value value;
+    if (!evaluate(interpreter, operand, &value)) {
         return false;
     }
-    if (result->as.integer == INT64_MIN) {
-        return execution_error(interpreter, node->token, "Runtime Error", "integer overflow");
-    }
-    result->as.integer = -result->as.integer;
-    return true;
+    const char *error = value_negate(value, result);
+    return !error || execution_error(interpreter, node->token, "Runtime Error", error);
 }
 
 static bool evaluate_binary(Interpreter *interpreter, const AstNode *node, Value *result)
@@ -143,38 +124,8 @@ static bool evaluate_binary(Interpreter *interpreter, const AstNode *node, Value
         !evaluate(interpreter, node->as.binary.right, &right)) {
         return false;
     }
-
-    *result = (Value){.type = TYPE_BOOL};
-    switch (node->token.kind) {
-    case TOKEN_EQUAL:
-        result->as.boolean = value_equal(left, right);
-        break;
-    case TOKEN_NOT_EQUAL:
-        result->as.boolean = !value_equal(left, right);
-        break;
-    case TOKEN_LESS:
-        result->as.boolean = left.as.integer < right.as.integer;
-        break;
-    case TOKEN_LESS_EQUAL:
-        result->as.boolean = left.as.integer <= right.as.integer;
-        break;
-    case TOKEN_GREATER:
-        result->as.boolean = left.as.integer > right.as.integer;
-        break;
-    case TOKEN_GREATER_EQUAL:
-        result->as.boolean = left.as.integer >= right.as.integer;
-        break;
-    default: {
-        *result = (Value){.type = TYPE_INT};
-        const char *error = value_arithmetic(node->token.kind, left.as.integer,
-                                             right.as.integer, &result->as.integer);
-        if (error) {
-            return execution_error(interpreter, node->token, "Runtime Error", error);
-        }
-        break;
-    }
-    }
-    return true;
+    const char *error = value_binary(node->token.kind, left, right, result);
+    return !error || execution_error(interpreter, node->token, "Runtime Error", error);
 }
 
 static bool invoke(Interpreter *interpreter, Closure closure, const Value *arguments,
@@ -253,15 +204,7 @@ static bool apply_map(Interpreter *interpreter, Token token, const Value *argume
 static bool apply_print(Interpreter *interpreter, const AstNode *node,
                         const Value *arguments, Value *result)
 {
-    for (size_t index = 0; index < node->as.call.count; ++index) {
-        if (index > 0) {
-            fputc(' ', interpreter->output);
-        }
-        value_print(interpreter->output, arguments[index]);
-    }
-    fputc('\n', interpreter->output);
-
-    if (ferror(interpreter->output)) {
+    if (!value_print_line(interpreter->output, arguments, node->as.call.count)) {
         return execution_error(interpreter, node->token, "Runtime Error", "could not write output");
     }
     *result = (Value){.type = TYPE_UNIT};
@@ -466,7 +409,7 @@ static bool evaluate_expression(Interpreter *interpreter, const AstNode *node, V
 {
     switch (node->kind) {
     case AST_LITERAL:
-        return evaluate_literal(interpreter, node->token, result);
+        return evaluate_literal(interpreter, node->token, false, result);
     case AST_NEW:
         return evaluate_new(interpreter, node, result);
     case AST_MEMBER:

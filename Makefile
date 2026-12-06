@@ -2,9 +2,10 @@ CFLAGS ?= -std=c17 -O2 -Wall -Wextra -Wpedantic
 
 SOURCES = src/main.c src/common/source.c src/common/arena.c src/frontend/lexer.c \
           src/frontend/parser.c src/frontend/ast.c src/frontend/desugar.c \
-          src/semantic/typecheck.c src/runtime/value.c src/interpreter/interpreter.c
+          src/semantic/typecheck.c src/runtime/value.c src/interpreter/interpreter.c \
+          src/bytecode/bytecode.c src/bytecode/compiler.c src/bytecode/vm.c
 OBJECTS = $(patsubst src/%.c,build/%.o,$(SOURCES))
-HEADERS = -Isrc/common -Isrc/frontend -Isrc/semantic -Isrc/runtime -Isrc/interpreter
+HEADERS = -Isrc/common -Isrc/frontend -Isrc/semantic -Isrc/runtime -Isrc/interpreter -Isrc/bytecode
 
 .PHONY: all clean test
 
@@ -25,6 +26,7 @@ test: nitlang
 	sh tests/desugaring.sh ./nitlang
 	sh tests/objects.sh ./nitlang
 	sh tests/exceptions.sh ./nitlang
+	sh tests/bytecode.sh ./nitlang
 
 clean:
 	rm -rf build nitlang
