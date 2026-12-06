@@ -243,6 +243,7 @@ static bool define(Checker *checker, Scope *scope, AstNode *node, const CheckedT
 }
 
 static const CheckedType *check_expression(Checker *checker, const Scope *scope, AstNode *node);
+static bool check_condition(Checker *checker, const Scope *scope, AstNode *condition);
 
 static const CheckedType *check_binary(Checker *checker, const Scope *scope, AstNode *node)
 {
@@ -436,6 +437,28 @@ static const Binding *check_location(Checker *checker, const Scope *scope, Token
     return binding;
 }
 
+static const CheckedType *check_if_expression(Checker *checker, const Scope *scope,
+                                              const AstNode *node)
+{
+    if (!check_condition(checker, scope, node->as.if_expression.condition)) {
+        return NULL;
+    }
+
+    AstNode *when_true = node->as.if_expression.when_true;
+    const CheckedType *first = check_expression(checker, scope, when_true);
+    if (!first) {
+        return NULL;
+    }
+    const CheckedType *second = check_expression(checker, scope, node->as.if_expression.when_false);
+    if (!second) {
+        return NULL;
+    }
+    if (!same_type(first, second) || first == &unit_type) {
+        return type_error(checker, when_true->token, "conditional branches must have the same value type");
+    }
+    return first;
+}
+
 static const CheckedType *check_expression(Checker *checker, const Scope *scope, AstNode *node)
 {
     switch (node->kind) {
@@ -467,6 +490,8 @@ static const CheckedType *check_expression(Checker *checker, const Scope *scope,
     }
     case AST_BINARY:
         return check_binary(checker, scope, node);
+    case AST_IF_EXPRESSION:
+        return check_if_expression(checker, scope, node);
     case AST_CALL:
         return check_call(checker, scope, node);
     case AST_LIST:

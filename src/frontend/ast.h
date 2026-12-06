@@ -18,11 +18,14 @@ typedef enum {
     AST_ASSIGN,
     AST_BLOCK,
     AST_IF,
+    AST_IF_EXPRESSION,
     AST_WHILE,
     AST_LITERAL,
     AST_IDENTIFIER,
     AST_UNARY,
     AST_BINARY,
+    AST_AND,
+    AST_FOR,
     AST_CALL,
 } AstKind;
 
@@ -83,6 +86,17 @@ struct AstNode {
             AstNode *condition;
             AstNode *body;
         } loop;
+        struct {
+            Token variable;
+            AstNode *start;
+            AstNode *end;
+            AstNode *body;
+        } for_loop;
+        struct {
+            AstNode *condition;
+            AstNode *when_true;
+            AstNode *when_false;
+        } if_expression;
         struct {
             AstNode *operand;
         } unary;

@@ -1,8 +1,11 @@
 #include "parser.h"
 
+#include <string.h>
+
 enum {
     PRECEDENCE_LOWEST = 1,
-    PRECEDENCE_EQUALITY = 1,
+    PRECEDENCE_AND = PRECEDENCE_LOWEST,
+    PRECEDENCE_EQUALITY,
     PRECEDENCE_COMPARISON,
     PRECEDENCE_SUM,
     PRECEDENCE_PRODUCT,
@@ -90,6 +93,8 @@ static unsigned max_height(unsigned first, unsigned second)
 static int precedence(TokenKind kind)
 {
     switch (kind) {
+    case TOKEN_AND:
+        return PRECEDENCE_AND;
     case TOKEN_EQUAL:
     case TOKEN_NOT_EQUAL:
         return PRECEDENCE_EQUALITY;
@@ -288,7 +293,8 @@ static AstNode *parse_expression_body(Parser *parser, int minimum, bool multilin
             return NULL;
         }
         unsigned height = max_height(left->height, right->height);
-        AstNode *binary = new_node(parser, AST_BINARY, operator, height);
+        AstKind kind = operator.kind == TOKEN_AND ? AST_AND : AST_BINARY;
+        AstNode *binary = new_node(parser, kind, operator, height);
         if (!binary) {
             return NULL;
         }
@@ -547,6 +553,55 @@ static AstNode *parse_while(Parser *parser)
     return loop;
 }
 
+static bool expect_range(Parser *parser)
+{
+    Token name = parser->current;
+    static const char range[] = "range";
+    if (name.kind != TOKEN_IDENTIFIER || name.length != sizeof(range) - 1 ||
+        memcmp(name.text, range, sizeof(range) - 1) != 0) {
+        report(parser, PARSE_SYNTAX_ERROR, name, "expected 'range' after 'in'");
+        return false;
+    }
+    advance(parser);
+    return true;
+}
+
+static AstNode *parse_for(Parser *parser)
+{
+    Token keyword = advance(parser);
+    Token variable = parser->current;
+    if (!expect(parser, TOKEN_IDENTIFIER, "expected loop variable after 'for'") ||
+        !expect(parser, TOKEN_IN, "expected 'in' after loop variable") ||
+        !expect_range(parser) ||
+        !expect(parser, TOKEN_LEFT_PAREN, "expected '(' after 'range'")) {
+        return NULL;
+    }
+
+    AstNode *start = parse_expression(parser, PRECEDENCE_LOWEST, true);
+    if (!start || !expect(parser, TOKEN_COMMA, "expected ',' after range start")) {
+        return NULL;
+    }
+    AstNode *end = parse_expression(parser, PRECEDENCE_LOWEST, true);
+    if (!end || !expect(parser, TOKEN_RIGHT_PAREN, "expected ')' after range end")) {
+        return NULL;
+    }
+
+    skip_newlines(parser);
+    AstNode *body = parse_block(parser);
+    if (!body) {
+        return NULL;
+    }
+
+    AstNode *loop = new_node(parser, AST_FOR, keyword, 0);
+    if (loop) {
+        loop->as.for_loop.variable = variable;
+        loop->as.for_loop.start = start;
+        loop->as.for_loop.end = end;
+        loop->as.for_loop.body = body;
+    }
+    return loop;
+}
+
 static bool parse_parameters(Parser *parser, AstNode **tail)
 {
     skip_newlines(parser);
@@ -664,6 +719,8 @@ static AstNode *parse_statement(Parser *parser)
         return parse_if(parser);
     case TOKEN_WHILE:
         return parse_while(parser);
+    case TOKEN_FOR:
+        return parse_for(parser);
     case TOKEN_LEFT_BRACE:
         return parse_block(parser);
     case TOKEN_IDENTIFIER: {

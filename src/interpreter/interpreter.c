@@ -292,6 +292,18 @@ static bool evaluate_call(Interpreter *interpreter, const AstNode *node, Value *
     return success;
 }
 
+static bool evaluate_if_expression(Interpreter *interpreter, const AstNode *node, Value *result)
+{
+    Value condition;
+    if (!evaluate(interpreter, node->as.if_expression.condition, &condition)) {
+        return false;
+    }
+
+    const AstNode *branch = condition.as.boolean
+        ? node->as.if_expression.when_true : node->as.if_expression.when_false;
+    return evaluate(interpreter, branch, result);
+}
+
 static bool evaluate_expression(Interpreter *interpreter, const AstNode *node, Value *result)
 {
     switch (node->kind) {
@@ -304,6 +316,8 @@ static bool evaluate_expression(Interpreter *interpreter, const AstNode *node, V
         return evaluate_unary(interpreter, node, result);
     case AST_BINARY:
         return evaluate_binary(interpreter, node, result);
+    case AST_IF_EXPRESSION:
+        return evaluate_if_expression(interpreter, node, result);
     case AST_CALL:
         return evaluate_call(interpreter, node, result);
     case AST_LIST:

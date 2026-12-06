@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "desugar.h"
 #include "interpreter.h"
 #include "parser.h"
 #include "source.h"
@@ -9,13 +10,14 @@
 int main(int argc, char **argv)
 {
     bool dump_ast = argc == 3 && strcmp(argv[1], "--ast") == 0;
+    bool dump_core = argc == 3 && strcmp(argv[1], "--core-ast") == 0;
     bool run = argc == 2 && argv[1][0] != '-';
-    if (!dump_ast && !run) {
-        fprintf(stderr, "Usage: %s [--ast] FILE.nit\n", argv[0]);
+    if (!dump_ast && !dump_core && !run) {
+        fprintf(stderr, "Usage: %s [--ast | --core-ast] FILE.nit\n", argv[0]);
         return 2;
     }
 
-    const char *path = argv[dump_ast ? 2 : 1];
+    const char *path = argv[run ? 1 : 2];
     const char *error;
     Source source;
     if (!source_read(&source, path, &error)) {
@@ -34,10 +36,15 @@ int main(int argc, char **argv)
     } else if (dump_ast) {
         ast_dump(stdout, &ast);
         success = true;
-    } else {
-        size_t slot_count;
-        success = typecheck(&ast, &slot_count, &diagnostic) &&
-                  interpret(&ast, slot_count, stdout, &diagnostic);
+    } else if (desugar(&ast, &diagnostic)) {
+        if (dump_core) {
+            ast_dump(stdout, &ast);
+            success = true;
+        } else {
+            size_t slot_count;
+            success = typecheck(&ast, &slot_count, &diagnostic) &&
+                      interpret(&ast, slot_count, stdout, &diagnostic);
+        }
     }
 
     if (!success) {

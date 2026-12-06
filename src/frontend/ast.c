@@ -145,6 +145,24 @@ static void write_node(FILE *output, const AstNode *node)
             write_node(output, node->as.conditional.else_block);
         }
         break;
+    case AST_IF_EXPRESSION:
+        fputs("(if-expr ", output);
+        write_node(output, node->as.if_expression.condition);
+        fputc(' ', output);
+        write_node(output, node->as.if_expression.when_true);
+        fputc(' ', output);
+        write_node(output, node->as.if_expression.when_false);
+        break;
+    case AST_FOR:
+        fputs("(for ", output);
+        write_token(output, node->as.for_loop.variable);
+        fputs(" (range ", output);
+        write_node(output, node->as.for_loop.start);
+        fputc(' ', output);
+        write_node(output, node->as.for_loop.end);
+        fputs(") ", output);
+        write_node(output, node->as.for_loop.body);
+        break;
     case AST_WHILE:
         fputs("(while ", output);
         write_node(output, node->as.loop.condition);
@@ -162,6 +180,7 @@ static void write_node(FILE *output, const AstNode *node)
         write_node(output, node->as.unary.operand);
         break;
     case AST_BINARY:
+    case AST_AND:
         fputc('(', output);
         write_token(output, node->token);
         fputc(' ', output);
