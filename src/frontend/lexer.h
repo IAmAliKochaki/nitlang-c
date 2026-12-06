@@ -1,0 +1,54 @@
+#ifndef NITLANG_LEXER_H
+#define NITLANG_LEXER_H
+
+#include "source.h"
+
+typedef enum {
+    TOKEN_EOF,
+    TOKEN_ERROR,
+    TOKEN_NEWLINE,
+    TOKEN_SEMICOLON,
+    TOKEN_IDENTIFIER,
+    TOKEN_INTEGER,
+    TOKEN_STRING,
+    TOKEN_TRUE,
+    TOKEN_FALSE,
+    TOKEN_LET,
+    TOKEN_INT_TYPE,
+    TOKEN_BOOL_TYPE,
+    TOKEN_STRING_TYPE,
+    TOKEN_LEFT_PAREN,
+    TOKEN_RIGHT_PAREN,
+    TOKEN_COMMA,
+    TOKEN_COLON,
+    TOKEN_PLUS,
+    TOKEN_MINUS,
+    TOKEN_STAR,
+    TOKEN_SLASH,
+    TOKEN_ASSIGN,
+    TOKEN_EQUAL,
+    TOKEN_NOT_EQUAL,
+    TOKEN_LESS,
+    TOKEN_LESS_EQUAL,
+    TOKEN_GREATER,
+    TOKEN_GREATER_EQUAL,
+} TokenKind;
+
+typedef struct {
+    TokenKind kind;
+    SourcePosition position;
+    const char *text;
+    size_t length;
+    const char *error;
+} Token;
+
+typedef struct {
+    const Source *source;
+    size_t offset;
+    SourcePosition position;
+} Lexer;
+
+void lexer_init(Lexer *lexer, const Source *source);
+Token lexer_next(Lexer *lexer);
+
+#endif
